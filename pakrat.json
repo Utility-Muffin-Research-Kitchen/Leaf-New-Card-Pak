@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "id": "org.umrk.newcard",
+  "name": "New Card",
+  "summary": "Make a Leaf 1.0 card in your second slot, with your games and saves on it.",
+  "description": "Makes a card with Leaf 1.0 in the second slot of your Miniloong Pocket 1, without a computer. New Card erases the card you put there, sets it up, and copies your games, saves, artwork and BIOS files to it. Then you swap the cards. Your old card stays as it is, so you can always go back to it.",
+  "author": "Utility Muffin Research Kitchen",
+  "repo_url": "https://github.com/Utility-Muffin-Research-Kitchen/Leaf-New-Card-Pak",
+  "categories": ["utilities"],
+  "leaf": {
+    "packages": [
+      {
+        "platform": "mlp1",
+        "version": "0.1.0",
+        "min_leaf_version": "0.14.0",
+        "artifact_name": "NewCard.pak.zip",
+        "install_name": "NewCard.pak",
+        "runtime_manifest_path": "pak.json",
+        "package_dir": "build/mlp1/package/NewCard.pak",
+        "build_command": ["make", "package-platform", "PLATFORM=mlp1"]
+      }
+    ]
+  }
+}

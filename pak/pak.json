@@ -1,0 +1,9 @@
+{
+  "name": "New Card",
+  "icon": "res/icon.png",
+  "platform": "mlp1",
+  "pak_version": "0.1.0",
+  "min_leaf_version": "0.14.0",
+  "author": "Helaas, UMRK",
+  "description": "Makes a card with Leaf 1.0 in your second slot and copies your games and saves to it. Your old card stays as it is."
+}

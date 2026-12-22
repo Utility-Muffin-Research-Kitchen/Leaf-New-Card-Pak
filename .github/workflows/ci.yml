@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# The toolchain image and the programs it makes are arm64
+jobs:
+  package:
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [package-smoke, test-ui, test]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: Leaf-New-Card-Pak
+      - id: lock
+        working-directory: Leaf-New-Card-Pak
+        run: python3 -c 'import json; print("catastrophe=" + json.load(open("release-lock.json"))["catastrophe_commit"])' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: Utility-Muffin-Research-Kitchen/Catastrophe
+          ref: ${{ steps.lock.outputs.catastrophe }}
+          path: Catastrophe
+      # The engine's tests mount made-up exFAT cards
+      - if: matrix.run == 'test'
+        run: sudo apt-get update -qq && sudo apt-get install -qqy "linux-modules-extra-$(uname -r)" && sudo modprobe -a exfat loop
+      - working-directory: Leaf-New-Card-Pak
+        run: make ${{ matrix.run }}

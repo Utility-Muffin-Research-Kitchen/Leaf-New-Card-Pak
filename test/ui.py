@@ -1,0 +1,288 @@
+"""The app's screens, driven with keys in a virtual display, with an engine that
+plays a part. In the newcard-ui container: ui.py CASE... Screens go to build/ui."""
+import json, os, pathlib, shutil, signal, subprocess, sys, time, struct
+
+W = pathlib.Path("/w")
+APP = os.environ.get("APP", "newcard-linux")
+OUT = W / "build/ui" / APP
+NAME = os.environ.get("NAME", "1")
+T = pathlib.Path(f"/tmp/ui-{NAME}")
+ENV = dict(os.environ, DISPLAY=f":{NAME}", CAT_WINDOW_WIDTH="960", CAT_WINDOW_HEIGHT="720", SDL_RENDER_DRIVER="software",
+           NEWCARD_PAK_DIR=str(T / "pak"), NEWCARD_STATE=str(T / "state"), SDCARD_PATH=str(T / "card"),
+           UMRK_DAEMON_SOCKET=str(T / "leaf.sock"), CAT_INPUT_WAKE_EVENT=str(T / "pad"), LOGS_PATH=str(T))
+# Leaf's own look, as the launcher hands it to an app
+C = W / "build/catastrophe/res"
+ENV.update(CAT_THEME_NAME="Leaf", CAT_FONTS_DIR=str(C / "fonts"), CAT_FONT_PATH="Nunito/Nunito-Bold.ttf", CAT_STATUS_ASSETS_DIR=str(C / "assets"),
+           CAT_PILL_CORNER_MASK="9", CAT_PILL_RADIUS_RATIO="0.50", CAT_COLOR_ACCENT="#1E331E", CAT_COLOR_BACKGROUND="#0F160E",
+           CAT_COLOR_TEXT="#E8F1E3", CAT_COLOR_HINT="#7E9579", CAT_COLOR_HIGHLIGHT="#7FB069", CAT_COLOR_BUTTON_LABEL="#0F160E",
+           CAT_COLOR_BUTTON_GLYPH_BG="#7FB069", ASAN_OPTIONS="detect_leaks=0")
+passed = failed = 0
+
+FAKE = """#!/usr/bin/env python3
+import pathlib, signal, sys, time
+t = pathlib.Path(%r)
+(t / "calls").open("a").write(" ".join(sys.argv[1:]) + "\\n")
+def stop(*a):
+    (t / "stopped").write_text("1")
+    print("error\\tstopped\\t", flush=True)
+    sys.exit(1)
+if sys.argv[1] in ("card", "size"):
+    print((t / (sys.argv[1] + ".line")).read_text().strip(), flush=True)
+else:
+    signal.signal(signal.SIGTERM, stop)
+    said = 0
+    while True: # says what the test puts in the file, when it does
+        lines = (t / "make").read_text().split("\\n")[:-1]
+        for line in lines[said:]:
+            print(line, flush=True)
+            if line.startswith("done"):
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                sys.stdout.close()
+                time.sleep(15)
+                (t / "outlived").write_text("1")
+                sys.exit()
+        said = len(lines)
+        time.sleep(0.05)
+""" % str(T)
+
+FILES = "card\tcid-1-2\t127865454592\tSD128\tfiles\t23400000000"
+SIZE = "size\t9468\t41800000000\t46000000000\t3700000000\t119\t3452\t1\t1"
+PAIR = "image\txylem-mlp1.img.xz\t-\t1\tab\t1\nleaf\tLeaf-1.0.0-xylem-mlp1.zip\t-\t1\tab\t1\n"
+
+
+def ok(what, good, more=""):
+    global passed, failed
+    passed, failed = passed + bool(good), failed + (not good)
+    print(f"  {'ok  ' if good else 'FAIL'} {what}{'' if good else '   ' + str(more)[:600]}", flush=True)
+
+
+class App:
+    def __init__(self, card=FILES, size=SIZE, make="", release='{"version": "0.14.0"}', **env):
+        shutil.rmtree(T, ignore_errors=True)
+        for d in ("pak/bin", "pak/res", "state", "card/.umrk/mlp1"):
+            (T / d).mkdir(parents=True)
+        (T / "pak/bin/newcard-engine").write_text(FAKE)
+        (T / "pak/bin/newcard-engine").chmod(0o755)
+        (T / "pak/res/pair").write_text(PAIR)
+        (T / "card/.umrk/mlp1/release.json").write_text(release)
+        self.card(card)
+        (T / "size.line").write_text(size)
+        (T / "make").write_text(make)
+        # The device build sleeps on the pad's event node, not on X: a pipe stands in for one
+        os.mkfifo(T / "pad")
+        self.pad = os.open(T / "pad", os.O_RDWR | os.O_NONBLOCK)
+        self.p = subprocess.Popen([str(W / "build" / APP)], env=dict(ENV, **env), stderr=open(T / "err", "w"))
+        time.sleep(1.5)
+
+    def card(self, line):
+        (T / "card.tmp").write_text(line)
+        os.rename(T / "card.tmp", T / "card.line")
+
+    def say(self, *lines, wait=0.7):
+        with open(T / "make", "a") as f:
+            f.write("".join(l + "\n" for l in lines))
+        time.sleep(wait)
+
+    def hold(self, seconds, shot=None):
+        """A down for this long, whatever a screenshot takes"""
+        t = time.time()
+        subprocess.run(["xdotool", "keydown", "a"], env=ENV, check=True)
+        if shot:
+            time.sleep(1)
+            self.shot(shot)
+        time.sleep(max(0, seconds - (time.time() - t)))
+        took = time.time() - t
+        subprocess.run(["xdotool", "keyup", "a"], env=ENV, check=True)
+        time.sleep(0.4)
+        return took
+
+    def key(self, *names, wait=0.4):
+        for n in names:
+            subprocess.run(["xdotool", "key", n], env=ENV, check=True)
+            time.sleep(0.02)
+            os.write(self.pad, struct.pack("llHHi", 0, 0, 1, 0x130, 1)) # EV_KEY, BTN_SOUTH
+            time.sleep(wait)
+
+    def shot(self, name):
+        OUT.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["import", "-window", "root", str(OUT / f"{name}.png")], env=ENV, check=True)
+
+    def calls(self):
+        return (T / "calls").read_text().splitlines() if (T / "calls").exists() else []
+
+    def makes(self):
+        return [c for c in self.calls() if c.startswith("make")]
+
+    def ended(self, seconds=3):
+        try:
+            return self.p.wait(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def close(self):
+        if self.p.poll() is None:
+            self.p.kill()
+            self.p.wait()
+        os.close(self.pad)
+
+
+def case_path():
+    """From the first screen to turning off, with Copy"""
+    a = App()
+    a.shot("1-start")
+    a.key("a", wait=1)
+    a.shot("2-choose")
+    a.key("Right")
+    a.shot("3-choose-keep")
+    a.key("Right", "a")
+    a.shot("4-erase")
+    # Many: a clock mistake once made every other press erase
+    for i in range(40):
+        a.key("a", wait=0.02 + i / 1000)
+    time.sleep(0.5)
+    ok("forty short presses don't erase", not a.makes())
+    took = a.hold(2.4, "5-erase-held")
+    ok(f"nor does {took:.1f} s", took < 3 and not a.makes(), took)
+    a.hold(3.4)
+    ok("three seconds do, for the card on the screen, with a copy",
+       len(a.makes()) == 1 and "--id cid-1-2" in a.makes()[0] and "--copy" in a.makes()[0], a.makes())
+    a.say("step\timage", "progress\t20\t3480")
+    a.shot("6-image")
+    a.say("step\tcopy", "progress\t430\t1930",
+          "file\t4210\t9468\tRoms/PSX/Final Fantasy IX (Europe) (Disc 2) (Track 1 of 1) with a rather long name.bin")
+    a.shot("7-copy")
+    a.say("pause\tbattery")
+    a.shot("7b-paused")
+    a.say("resume", "step\tcheck", "progress\t870\t410", "file\t812\t9468\tImages/SNES/Chrono Trigger (USA).png")
+    a.shot("8-check")
+    a.say("step\tfinish", "progress\t1000\t0", "done\t9468\t2")
+    a.shot("9-swap")
+    a.key("a", wait=1)
+    a.shot("9b-no-answer")
+    a.key("a", "b")
+    ok("the app closes", a.ended() == 0, a.p.poll())
+    for _ in range(170):
+        if (T / "outlived").exists():
+            break
+        time.sleep(0.1)
+    ok("the engine lives on and keeps the card", (T / "outlived").exists())
+    a.close()
+
+
+def case_stop():
+    """Stop asks first, then stops the engine"""
+    a = App()
+    a.key("a", wait=1)
+    a.key("a")
+    a.hold(3.4)
+    a.say("step\tcopy", "progress\t430\t1930")
+    a.key("b")
+    a.shot("stop-ask")
+    a.key("b")
+    ok("Keep Going goes on", not (T / "stopped").exists() and a.p.poll() is None)
+    a.key("b", "a", wait=0.8)
+    a.shot("stop-done")
+    ok("Stop stops the engine", (T / "stopped").exists())
+    a.key("a", wait=1)
+    a.card(FILES.replace("files\t23400000000", "unfinished\t0"))
+    time.sleep(2)
+    a.shot("unfinished")
+    a.key("a")
+    a.shot("unfinished-go-on")
+    a.key("b", "b")
+    ok("the app closes", a.ended() == 0, a.p.poll())
+    a.close()
+
+
+def case_cards():
+    """No card, wrong cards, and a card that changes under the screens"""
+    a = App(card="none\tno-card")
+    a.key("a")
+    a.shot("wait")
+    a.card("none\tsmall")
+    time.sleep(1.5)
+    a.shot("wait-small")
+    a.card(FILES.replace("127865454592", "31914983424"))
+    time.sleep(1.6)
+    a.shot("choose-too-small-for-copy")
+    a.key("Right", "a")
+    a.shot("too-much")
+    a.key("a")
+    a.card("none\tno-card")
+    time.sleep(2.2)
+    a.shot("pulled")
+    ok("a pulled card is noticed", len([c for c in a.calls()[-3:] if c.startswith("card")]) == 3, a.calls()[-3:])
+    a.card(FILES.replace("files\t23400000000", "xylem\t0"))
+    time.sleep(1.5)
+    a.shot("holds-leaf-1.0")
+    a.key("a")
+    a.shot("erase-everything")
+    a.key("b")
+    a.card("none\tseveral")
+    time.sleep(1.5)
+    a.shot("several")
+    a.key("b")
+    ok("the app closes", a.ended() == 0, a.p.poll())
+    a.close()
+
+
+def case_refuse():
+    """Reasons not to start"""
+    for name, k in (("old-leaf", {"release": '{"version": "0.13.2"}'}), ("no-files", {"size": SIZE[:-3] + "0\t0"}),
+                    ("one-file", {"size": SIZE[:-3] + "1\t0"}), ("finished", {"card": FILES.replace("files", "finished")})):
+        a = App(**k)
+        time.sleep(0.5)
+        a.shot(f"refuse-{name}")
+        a.key(*(["b", "b"] if name == "finished" else ["b"]), wait=1) # Not Now, then Exit
+        ok(f"{name}: the app closes", a.ended() == 0, a.p.poll())
+        ok(f"{name}: nothing was made", not a.makes())
+        a.close()
+    a = App()
+    a.p.send_signal(signal.SIGTERM)
+    ok("SIGTERM closes the app", a.ended() == 0, a.p.poll())
+    a.close()
+
+
+def case_device():
+    """The device build waits in poll(), not in SDL: a card that comes and goes, and SIGTERM"""
+    a = App()
+    a.key("a", wait=1)
+    a.shot("device-list")
+    a.key("Right", "Left") # a button used to use up the list's one refresh
+    before = len(a.calls())
+    a.card("none\tno-card")
+    time.sleep(4)
+    ok("the list looks at the card on its own", len(a.calls()) >= before + 3, a.calls()[before:])
+    a.shot("device-pulled")
+    a.card(FILES)
+    time.sleep(3)
+    a.shot("device-back")
+    a.p.send_signal(signal.SIGTERM)
+    ok("SIGTERM closes the app", a.ended() == 0, a.p.poll())
+    a.close()
+
+
+def case_term():
+    """Leaf ends the app while the engine works"""
+    a = App()
+    a.key("a", wait=1)
+    a.key("a")
+    a.hold(3.4)
+    a.say("step\tcopy", "progress\t430\t1930")
+    a.p.send_signal(signal.SIGTERM)
+    ok("SIGTERM closes the app", a.ended() == 0, a.p.poll())
+    ok("and stops the engine first", (T / "stopped").exists())
+    a.close()
+
+
+if __name__ == "__main__":
+    x = subprocess.Popen(["Xvfb", f":{NAME}", "-screen", "0", "960x720x24"], stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    for name in sys.argv[1:]:
+        print(f"== {name}", flush=True)
+        globals()["case_" + name]()
+        err = (T / "err").read_text()
+        ok("nothing on stderr", "Sanitizer" not in err and "runtime error" not in err, err)
+    x.kill()
+    print(f"{passed} passed, {failed} failed")
+    sys.exit(failed > 0)

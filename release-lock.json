@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "catastrophe_commit": "42b9433c84837fa3ca625dec7976518f7a768247",
+  "mlp1_toolchain_image": "ghcr.io/utility-muffin-research-kitchen/mlp1-toolchain@sha256:66aac16fb8b07e663c9b4d66970f272df195a6eba98dfad8286eabbaa617faf9",
+  "sources": {
+    "exfatprogs-1.2.9.tar.xz": {
+      "url": "https://github.com/exfatprogs/exfatprogs/releases/download/1.2.9/exfatprogs-1.2.9.tar.xz",
+      "sha256": "d9a42197c6ff9e6a8e923789413008e317415cf7a4ab85c486c5ffcaf49ca175"
+    },
+    "util-linux-2.41.4.tar.xz": {
+      "url": "https://www.kernel.org/pub/linux/utils/util-linux/v2.41/util-linux-2.41.4.tar.xz",
+      "sha256": "a8c213cc06048862602a42b2d299b340001f6d05c4407b549f3e03521df83688"
+    },
+    "xz-5.8.3.tar.xz": {
+      "url": "https://github.com/tukaani-project/xz/releases/download/v5.8.3/xz-5.8.3.tar.xz",
+      "sha256": "fff1ffcf2b0da84d308a14de513a1aa23d4e9aa3464d17e64b9714bfdd0bbfb6"
+    }
+  }
+}
