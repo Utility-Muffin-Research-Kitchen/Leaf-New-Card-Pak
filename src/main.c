@@ -151,12 +151,14 @@ void nc_plan(double seconds) {
     planned += seconds;
 }
 
+static int slow = 1;
+
 void nc_worked(double seconds) {
     worked += seconds;
     double now = nc_now();
     if (now - last_said < 0.5) return;
     last_said = now;
-    double pace = worked > 20 ? (now - planned_at) / worked : 1;
+    double pace = worked > 20 ? (now - planned_at) / worked : slow;
     double left = planned > worked ? (planned - worked) * pace : 0;
     nc_say("progress\t%d\t%d", planned > 0 ? (int)(1000 * (worked < planned ? worked / planned : 1)) : 0, (int)left);
 }
@@ -353,7 +355,7 @@ static int say_card(const char *leaf_root) {
         if (strcmp(j.done, card.id) == 0) snprintf(holds, sizeof holds, "finished");
         else if (!j.done[0] && strcmp(holds, "blank") == 0) snprintf(holds, sizeof holds, "unfinished");
     }
-    nc_say("card\t%s\t%llu\t%s\t%s\t%llu", card.id, card.sectors * 512, card.name, holds, used);
+    nc_say("card\t%s\t%llu\t%s\t%s\t%llu\t%d", card.id, card.sectors * 512, card.name, holds, used, card.slow);
     return 0;
 }
 
@@ -459,6 +461,7 @@ static int make_card(const char *leaf_root, const char *id, const char *pair, bo
     nc_card card;
     const char *why = NULL;
     if (!nc_find_card(leaf_root, &card, &why)) nc_fail("card", "%s", why);
+    slow = card.slow;
     unsigned long long start, len;
     nc_path(table_file, sizeof table_file, "/tmp/newcard-table-%d", (int)getpid());
     if (card.sectors * 512 < (unsigned long long)image.unpacked + 1024 * MIB) nc_fail("small", "the card is too small");
@@ -626,8 +629,12 @@ int main(int argc, char **argv) {
         /* The app going away is a stop */
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         char path[1024];
-        log_file = fopen(nc_path(path, sizeof path, "%s/engine.log", nc_state), "we");
+        /* Going on adds to the log of the run before */
+        struct stat st;
+        nc_path(path, sizeof path, "%s/engine.log", nc_state);
+        log_file = fopen(path, stat(path, &st) == 0 && st.st_size < 256 * 1024 ? "ae" : "we");
         if (!log_file) nc_fail("oldcard", "can't write %s: %s", path, strerror(errno));
+        nc_log("newcard-engine make%s", copy ? " --copy" : "");
         return make_card(leaf_root, id, pair, copy, extra);
     }
     fprintf(stderr,

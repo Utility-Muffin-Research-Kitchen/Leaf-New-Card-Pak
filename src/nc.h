@@ -46,6 +46,7 @@ typedef struct {
     char name[64];
     char from[64]; /* the card Leaf runs from, by its card id */
     unsigned long long sectors;
+    int slow;      /* how many times longer than on Black's fast second slot */
     char id[192];  /* cid-sectors-signature: what the user confirmed */
 } nc_card;
 

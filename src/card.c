@@ -53,6 +53,8 @@ static uint64_t signature(const char *disk) {
     return h;
 }
 
+static int slowness(const char *dev);
+
 bool nc_find_card(const char *leaf_root, nc_card *card, const char **why) {
     char leaf[64], root[64], type[32], text[64], path[PATH_MAX];
     struct stat st;
@@ -86,7 +88,20 @@ bool nc_find_card(const char *leaf_root, nc_card *card, const char **why) {
     if (card->sectors * 512 < 14ull * 1000 * 1000 * 1000) return *why = "small", false;
     snprintf(card->id, sizeof card->id, "%s-%llu-%016llx", card->cid, card->sectors,
              (unsigned long long)signature(card->dev));
+    card->slow = slowness(card->dev);
     return true;
+}
+
+/* Stock can leave a card at 50 MHz, also one that ran faster at another start.
+ * Everything then takes about twice as long. */
+static int slowness(const char *dev) {
+    char path[PATH_MAX], real[PATH_MAX], text[1024];
+    if (!realpath(nc_path(path, sizeof path, "%s/block/%s/device", NC_SYS, dev), real)) return 1;
+    char *address = strrchr(real, '/') + 1; /* "mmc3:0001" */
+    address[strcspn(address, ":")] = '\0';
+    if (!nc_read_text(nc_path(path, sizeof path, "%s/kernel/debug/%s/ios", NC_SYS, address), text, sizeof text)) return 1;
+    long hz = 0;
+    return sscanf(text, "clock: %ld", &hz) == 1 && hz > 0 && hz <= 50000000 ? 2 : 1;
 }
 
 bool nc_same_card(const char *id, const nc_card *card) {

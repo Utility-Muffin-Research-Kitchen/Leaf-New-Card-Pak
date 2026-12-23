@@ -125,13 +125,14 @@ typedef struct {
     bool there;
     char why[32], id[192], name[16], holds[32];
     unsigned long long bytes, used;
+    int slow; /* everything takes this many times longer */
 } card;
 
 static card read_card(void) {
     card c = {0};
-    char line[512], *f[6];
+    char line[512], *f[7];
     const char *argv[] = {engine, "card", "--leaf", leaf_root, "--state", state, NULL};
-    if (!ask(argv, "card", "none", line, sizeof line, f, 6)) snprintf(c.why, sizeof c.why, "engine");
+    if (!ask(argv, "card", "none", line, sizeof line, f, 7)) snprintf(c.why, sizeof c.why, "engine");
     else if (strcmp(f[0], "none") == 0) snprintf(c.why, sizeof c.why, "%s", f[1]);
     else {
         c.there = true;
@@ -140,6 +141,7 @@ static card read_card(void) {
         snprintf(c.name, sizeof c.name, "%s", f[3]);
         snprintf(c.holds, sizeof c.holds, "%s", f[4]);
         c.used = strtoull(f[5], NULL, 10);
+        c.slow = atoi(f[6]) > 1 ? atoi(f[6]) : 1;
     }
     return c;
 }
@@ -319,7 +321,7 @@ static answer choose(card *c, const plan *p, bool *copy, bool *chosen) {
     while (!stop_requested) {
         snprintf(space, sizeof space, "%s%s", size_text(*copy ? p->need_copy : p->need_keep, needs, sizeof needs),
                  *copy && !fits ? ", too much" : "");
-        snprintf(about, sizeof about, "About %s", time_text(p->base_seconds + (*copy ? p->copy_seconds : 0), takes, sizeof takes));
+        snprintf(about, sizeof about, "About %s", time_text(c->slow * (p->base_seconds + (*copy ? p->copy_seconds : 0)), takes, sizeof takes));
         cat_options_list_opts opts = {
             .title = "New Card",
             .items = items,
@@ -467,7 +469,7 @@ static outcome make(const card *c, bool copy) {
 
 static const char *problem(const char *code) {
     static const struct { const char *code, *text; } list[] = {
-        {"stopped", "Stopped.\n\nThe new card won't start until it's finished. Open New Card again to go on with it."},
+        {"stopped", "Stopped.\n\nThe new card won't start until it's finished. You can go on with it later."},
         {"charger", "Connect your charger first.\n\nThe new card can take a while, and the battery shouldn't run out halfway."},
         {"files", "A file for the new card is damaged.\n\nCopy the xylem and Leaf files to your old card again."},
         {"small", "Your games and saves don't fit on the new card.\n\nKeep them on your old card, or put in a bigger one."},

@@ -78,7 +78,11 @@ class Bench:
         return p
 
     def disk(self, name, number, sectors, kind, cid):
-        d = self.mk(f"sys/block/{name}/device").parent
+        host = name.replace("mmcblk", "mmc")
+        d = self.mk(f"sys/block/{name}")
+        self.mk(f"sys/devices/{host}:0001")
+        if not (d / "device").is_symlink():
+            (d / "device").symlink_to(f"../../devices/{host}:0001")
         (d / "size").write_text(f"{sectors}\n")
         (d / "ro").write_text("0\n")
         (d / "dev").write_text(number + "\n")
@@ -449,6 +453,12 @@ def case_card():
     b = Bench(games=False)
     first = b.find()
     ok("finds the card", first[0] == "card" and int(first[2]) == SECTORS * 512, first)
+    paces = [first[6]]
+    for hz in (200000000, 50000000):
+        (b.mk("sys/kernel/debug/mmc3") / "ios").write_text(f"clock:\t\t{hz} Hz\nvdd:\t\t21 (3.3 ~ 3.4 V)\n")
+        paces.append(b.find()[6])
+    ok("a card at 50 MHz takes twice as long", paces == ["1", "1", "2"], paces)
+    shutil.rmtree(T / "sys/kernel")
     start = b.bytes(0, 16 * MIB)
 
     def why(what, want):
@@ -519,10 +529,10 @@ def case_hidden():
             break
         time.sleep(0.05)
     card = b.find()
-    ok("an empty partition beside one nobody can read", card[4:] == ["unknown", "0"], card)
+    ok("an empty partition beside one nobody can read", card[4:6] == ["unknown", "0"], card)
     (T / "media/a.jpg").write_bytes(os.urandom(MIB))
     card = b.find()
-    ok("files beside one nobody can read: no size", card[4:] == ["files", "0"], card)
+    ok("files beside one nobody can read: no size", card[4:6] == ["files", "0"], card)
     b.close()
 
 
