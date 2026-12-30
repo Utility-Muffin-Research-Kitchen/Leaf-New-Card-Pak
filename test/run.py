@@ -357,6 +357,251 @@ def case_keep():
     b.close()
 
 
+class Saturn:
+    """A YabaSanshiro memory, written the way its BiosBUPWrite does"""
+    def __init__(self, data=None):
+        self.m = bytearray(data[1::2]) if data else bytearray(b"BackUpRam Format" * 4 + bytes((4 << 20) - 64))
+
+    def blocks(self, b):
+        out, i, at = [b], 0, 34
+        while True:
+            n = self.m[out[i] * 64 + at] << 8 | self.m[out[i] * 64 + at + 1]
+            at += 2
+            if at == 64:
+                i, at = i + 1, 4
+            if not n:
+                return out, self.m[out[i] * 64 + at:out[i] * 64 + 64] + b"".join(self.m[n * 64 + 4:n * 64 + 64] for n in out[i + 1:]) if i < len(out) else b""
+            out.append(n)
+
+    def starts(self):
+        return [b for b in range(2, 65536) if self.m[b * 64] & 0x80]
+
+    def saves(self):
+        out = {}
+        for b in self.starts():
+            date, size = (int.from_bytes(self.m[b * 64 + i:b * 64 + i + 4], "big") for i in (26, 30))
+            name = bytes(self.m[b * 64 + 4:b * 64 + 15]).rstrip(b"\0").decode()
+            out.setdefault(name, []).append((date, bytes(self.blocks(b)[1][:size])))
+        return out
+
+    def used(self):
+        all_ = [n for b in self.starts() for n in self.blocks(b)[0]]
+        assert len(all_) == len(set(all_)), "a block of two saves"
+        return set(all_)
+
+    def add(self, name, data, date=0):
+        used = self.used()
+        free = [b for b in range(2, 65536) if b not in used][:-(-(len(data) + 29) // 58)]
+        b = free[0] * 64
+        self.m[b:b + 64] = bytes(64)
+        self.m[b] = 0x80
+        self.m[b + 4:b + 15] = name.encode().ljust(11, b"\0")
+        self.m[b + 26:b + 34] = date.to_bytes(4, "big") + len(data).to_bytes(4, "big")
+        stream = b"".join(n.to_bytes(2, "big") for n in free[1:]) + b"\0\0" + data
+        self.m[b + 34:b + 64] = stream[:30].ljust(30, b"\0")
+        for i, n in enumerate(free[1:]):
+            self.m[n * 64:n * 64 + 64] = bytes(4) + stream[30 + 60 * i:90 + 60 * i].ljust(60, b"\0")
+        return self
+
+    def drop(self, name):
+        for b in range(2, 65536):
+            if self.m[b * 64] & 0x80 and self.m[b * 64 + 4:b * 64 + 15].rstrip(b"\0") == name.encode():
+                self.m[b * 64] = 0
+        return self
+
+    def file(self):
+        out = bytearray(b"\xff" * (8 << 20))
+        out[1::2] = self.m
+        return bytes(out)
+
+
+PSP = ".userdata/mlp1/ppsspp/config/ppsspp/PSP/"
+MINE, CORE = "Saves/YabaSanshiro/backup.bin", "Saves/YabaSanshiro/yabasanshiro/backup.bin"
+# Where Leaf 1.0 looks: what Leaf 0.14 left there
+OWN = {p: p for p in (PSP + "SAVEDATA/ULUS10041/DATA.BIN", PSP + "PPSSPP_STATE/ULUS10041_1.00_0.ppst",
+                      ".userdata/mlp1/pico8/cdata/celeste.p8d.txt", ".userdata/mlp1/pico8/favourites.txt")}
+MOVED = {"Saves/mGBA/Loose Game.srm": "Saves/Loose Game.srm", "Saves/mGBA/Loose Game.rtc": "Saves/Loose Game.rtc",
+         "States/mGBA/Loose Game.state3": "States/Loose Game.state3", "States/mGBA/Loose Game.state3.png": "States/Loose Game.state3.png",
+         "States/mGBA/Loose Game.state.auto": "States/Loose Game.state.auto",
+         "Saves/Snes9x/Deep.v1.srm": "Saves/Deep.v1.srm",
+         "Saves/Mupen64Plus-Next/Loose 64.srm": "Saves/Loose 64.srm", "Saves/arqN64/Loose 64.srm": "Saves/Loose 64.srm",
+         "Saves/arqN64/Zelda.srm": "Saves/Mupen64Plus-Next/Zelda.srm",
+         "BIOS/dc/flycastrophe/vmu_save_A1.bin": "Saves/Flycast/vmu_save_A1.bin", MINE: CORE}
+DRASTIC = {"Saves/NDS/Mario (Europe).dsv": ".umrk/mlp1/drastic/backup/Mario (Europe).dsv"}
+# What stays only where it is
+STAYS = ("Saves/Two Owners.srm", "Saves/No Game.srm", "Saves/No Core.srm", "Saves/readme.txt", "Saves/Taken.srm", "Saves/mGBA/Taken.srm",
+         "Saves/Mupen64Plus-Next/Both.srm", "Saves/arqN64/Both.srm", "Saves/Mupen64Plus-Next/sub/Under.srm", "Saves/N64/Zelda.sra",
+         "Saves/NDS/Old.sram", "Saves/NDS/There.dsv", "Saves/Flycast/dc_nvmem.bin")
+ROMS = ("GBA/Loose Game.gba", "GBA/Taken.gba", "snes/usa/Deep.v1.sfc", "N64/Loose 64.z64", "GBA/Two Owners.gba", "MD/Two Owners.md",
+        "GBA/No Core.gba", "PSX/No Core.cue", "PORTS/port.sh", "PORTS/data/save.dat")
+NEVER = (PSP + "SYSTEM/ppsspp.ini", ".userdata/mlp1/pico8/config.txt", ".umrk/mlp1/drastic/config/drastic.cfg",
+         ".umrk/mlp1/drastic/backup/There.dsv", ".umrk/mlp1/drastic/backup/note.txt", ".userdata/mlp1/retroarch/retroarch.cfg")
+
+
+def old_saves(b):
+    names = [*OWN, *MOVED.values(), *DRASTIC.values(), *STAYS, *("Roms/" + r for r in ROMS), *NEVER]
+    for i, path in enumerate(names):
+        p = b.card / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(os.urandom(900 + i) if path != CORE else Saturn().add("NIGHTS__01", b"n" * 500).file())
+        os.utime(p, (1700000000 + 2 * i,) * 2)
+    subprocess.run(["sync"])
+
+
+def size_line(b):
+    return sh(ENGINE, "size", "--leaf", b.card, "--pair", T / "pair", "--state", b.state, env=b.env()).split("\t")
+
+
+def case_moved():
+    """Every save the guide moves by hand, with Copy"""
+    b = Bench(games=False)
+    old_saves(b)
+    before, want = b.old_tree(), b.want()
+    want |= {to: before[of] for to, of in {**OWN, **MOVED, **DRASTIC}.items()}
+    size = size_line(b)
+    ok("size counts them, and those Keep would add", size[1] == str(len(want)) and size[9:] == [str(len(MOVED)), "0"], (len(want), len(MOVED), size))
+    lines = b.make()
+    ok("the card gets made", lines[-1] == ["done", str(len(want)), "0"], lines[-3:])
+    ok("the old card is unchanged", b.old_tree() == before)
+    b.finished(want)
+    b.let_go()
+    b.close()
+
+
+def case_moved_keep():
+    """The same with Keep: the main card's own go over, the rest gets a copy on the old card"""
+    b = Bench(games=False)
+    old_saves(b)
+    before = b.old_tree()
+    for where in ("copied", "moved"):
+        b.make(copy=False, cut=where)
+        ok(f"cut at {where}: was cut, and doesn't boot", b.last.returncode == -9 and not b.boots(), b.last.returncode)
+        now = b.old_tree()
+        ok(f"cut at {where}: the old card has all it had", {k: now.get(k) for k in before} == before)
+    lines = b.make(copy=False)
+    ok("the card gets made", lines[-1] == ["done", str(len(OWN)), "0"], lines[-3:])
+    now = b.old_tree()
+    ok("the old card has the copies, and nothing else is new or different",
+       now == before | {to: before[of] for to, of in MOVED.items()}, sorted(set(now) ^ set(before)))
+    b.finished({p: before[p] for p in OWN})
+    ok("then there's nothing to add", size_line(b)[9:] == ["0", "0"], size_line(b))
+    b.let_go()
+    b.close()
+
+
+def case_old_full():
+    """Keep, with no room on the old card: the new card gets made, and nothing half is left"""
+    b = Bench(old_fs="ext4", games=False)
+    old_saves(b)
+    before = b.old_tree()
+    (b.card / "Room.bin").write_bytes(bytes(4 * MIB))
+    with open(b.card / "Other.bin", "wb") as f:
+        for step in (64 * MIB, MIB, 65536):
+            try:
+                while True:
+                    os.posix_fallocate(f.fileno(), os.fstat(f.fileno()).st_size, step)
+            except OSError:
+                pass
+    (b.card / "Room.bin").unlink()
+    lines = b.make(copy=False)
+    skipped = [l[1] for l in lines if l[0] == "skip"]
+    ok("the card gets made, and says what is missing", lines[-1] == ["done", str(len(OWN)), "1"] and skipped == [MINE], lines[-3:])
+    (b.card / "Other.bin").unlink()
+    ok("the old card has the rest", b.old_tree() == before | {to: before[of] for to, of in MOVED.items() if to != MINE})
+    b.let_go()
+    b.close()
+
+
+def case_saturn():
+    """Two Saturn memories get put together"""
+    b = Bench(games=False)
+    long = os.urandom(9000)  # a table of several blocks
+    mine = Saturn().add("ONLY_MINE", b"m" * 336).add("GONE", b"g" * 2000).add("BOTH", b"mine" * 100).add("DATED", b"new" * 90, 900)
+    mine.drop("GONE")
+    core = Saturn().add("LONG", long).add("BOTH", b"core" * 100).add("DATED", b"old" * 70, 800).add("EDGE", b"e" * 86).add("SMALL", b"s")
+    want = {"ONLY_MINE": [(0, b"m" * 336)], "LONG": [(0, long)], "DATED": [(900, b"new" * 90)], "EDGE": [(0, b"e" * 86)], "SMALL": [(0, b"s")]}
+    ok("the test reads what it writes", core.saves()["LONG"] == [(0, long)] and len(core.saves()) == 5, list(core.saves()))
+
+    def put(mine_time, core_time, a=mine.file(), c=core.file()):
+        for path, data, when in ((MINE, a, mine_time), (CORE, c, core_time)):
+            p = b.card / path
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+            os.utime(p, (when, when))
+        subprocess.run(["sync"])
+
+    def on_new():
+        start = 4882432 * 512
+        loop = sh("losetup", "-f", "--show", "-o", start, "-r", b.new_img)
+        sh("mount", "-t", "exfat", "-o", "ro", loop, b.mk("look"))
+        data = [(T / "look" / p).read_bytes() for p in (MINE, CORE)]
+        sh("umount", T / "look")
+        sh("losetup", "-d", loop)
+        return data
+
+    for who, times, last in (("the standalone's", (1700000100, 1700000000), b"mine"), ("the core's", (1700000000, 1700000100), b"core")):
+        put(*times)
+        before = b.old_tree()
+        lines = b.make()
+        ok(f"{who} was last: made", lines[-1][0] == "done", lines[-2:])
+        b.let_go()
+        a, c = on_new()
+        got = Saturn(a)
+        ok(f"{who} was last: every save is in it once", got.saves() == want | {"BOTH": [(0, last * 100)]},
+           {k: [(d, len(v)) for d, v in s] for k, s in got.saves().items()})
+        ok(f"{who} was last: no block has two owners, and the spaces between stay", len(got.used()) and set(a[::2]) == {255})
+        ok(f"{who} was last: the other file is as it was", c == core.file())
+        ok(f"{who} was last: the old card is unchanged", b.old_tree() == before)
+    stray = Saturn(core.file())
+    stray.m[stray.blocks(stray.starts()[0])[0][3] * 64] = 0x80
+    put(1700000100, 1700000000, c=stray.file())
+    b.make()
+    b.let_go()
+    ok("a start mark inside a save doesn't come along", Saturn(on_new()[0]).saves() == want | {"BOTH": [(0, b"mine" * 100)]})
+    put(1700000000, 1700000100)
+    before = b.old_tree()
+    lines = b.make(copy=False)
+    now = b.old_tree()
+    copy = MINE.replace(".bin", "-0.14.bin")
+    ok("Keep: made", lines[-1][0] == "done", lines[-2:])
+    ok("Keep: put together on the old card", Saturn((b.card / MINE).read_bytes()).saves() == want | {"BOTH": [(0, b"core" * 100)]})
+    ok("Keep: the one that was there stays beside it", now[copy] == before[MINE])
+    ok("Keep: nothing else is different", {k: v for k, v in now.items() if k not in (MINE, copy)} == {k: v for k, v in before.items() if k != MINE})
+    ok("Keep: and that is enough", size_line(b)[9] == "0", size_line(b))
+    b.let_go()
+    broken = Saturn(core.file())
+    broken.m[2 * 64 + 34:2 * 64 + 36] = b"\0\1"  # a table that points into the header
+    short = core.file()[:65536]
+    for what, a, c, moved in (("the same twice", mine.file(), mine.file(), "0"), ("a short file", mine.file(), short, "0"),
+                              ("no memory at all", mine.file(), bytes(8 << 20), "0"), ("a broken last one", mine.file(), broken.file(), "0"),
+                              ("a broken first one", broken.file(), mine.file(), "1")):
+        put(1700000000, 1700000100, a, c)
+        ok(f"{what}: {'the good saves move' if moved == '1' else 'both stay as they are'}", size_line(b)[9] == moved, size_line(b))
+    b.close()
+
+
+def case_states():
+    """Which save states come to nothing"""
+    b = Bench(games=False)
+    seen = 0
+    for path, bit in (("States/mGBA/a.state", 0), ("States/Flycastrophe/a.state", 0), ("States/Flycast/note.txt", 0),
+                      (".umrk/mlp1/drastic/savestates/Mario_0.dss", 1), ("States/FlyCast Fast UMRK/Crazy.state99", 2),
+                      ("States/YabaSanshiro/T-1.yss", 4)):
+        p = b.card / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x")
+        seen |= bit
+        ok(f"{path}: {seen}", size_line(b)[10] == str(seen), size_line(b))
+    for path, bit in ((".umrk/mlp1/drastic/savestates/Mario_0.dss", 1), ("States/FlyCast Fast UMRK/Crazy.state99", 2)):
+        (b.card / path).unlink()
+    for path, want in ((".userdata/mlp1/fun-drastic/savestates/a.dss", 5), ("States/Flycast/Crazy.state.auto", 7)):
+        p = b.card / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x")
+        ok(f"{path}: {want}", size_line(b)[10] == str(want), size_line(b))
+    b.close()
+
+
 def case_cuts(where):
     """Killed at one place: the card doesn't boot. Then again, to the end"""
     b = Bench()

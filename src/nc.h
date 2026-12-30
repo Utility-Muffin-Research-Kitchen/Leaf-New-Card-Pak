@@ -58,6 +58,7 @@ typedef struct {
     char sha[65];
     bool have;     /* on the card, with this hash read from the source */
     bool skipped;  /* the old card couldn't give it */
+    bool over;     /* takes the place of the file that is there */
 } nc_item;
 
 typedef struct {
@@ -111,12 +112,21 @@ void nc_commit(int fd, const unsigned char *head, const char *table, unsigned lo
 
 /* copy.c */
 void nc_list_add(nc_list *list, const char *src, const char *dst, long long size, long long mtime);
+void nc_list_tree(nc_list *list, const char *root, const char *folder);
 void nc_list_folders(nc_list *list, const char *root);
 void nc_list_read(nc_list *list, const char *file);
 void nc_copy(nc_list *list, const char *to, int loop, const char *journal, bool go_on);
 void nc_copy_abandon(void);
 size_t nc_check(nc_list *list, const char *to);
 void nc_prune(const nc_list *list, const char *to); /* what an earlier run left and this one has no use for */
+
+/* saves.c */
+void nc_list_moved(nc_list *list, nc_list *card, const char *state);
+void nc_list_drastic(nc_list *list, const nc_list *card, const char *root);
+void nc_list_own(nc_list *list, const char *root);
+void nc_list_join(nc_list *list, const nc_list *more);
+int nc_lost_states(const nc_list *card, const char *root);
+size_t nc_add_to_old(const nc_list *moved, const char *root);
 
 /* ipc.c */
 bool nc_ask_leaf(const char *json, char *reply, size_t size);

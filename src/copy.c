@@ -37,13 +37,18 @@ void nc_list_add(nc_list *l, const char *src, const char *dst, long long size, l
 /* What moves as it is. The app's docs page names the same folders. */
 static const char *const FOLDERS[] = {"Roms",  "Images", "BIOS",        "Saves",     "States", "Cheats",
                                       "Themes", "Music", "Videos", "Screenshots", "Recordings"};
-/* Port scripts carry blocks that only work on stock */
-static const char *const LEFT_BEHIND[] = {"Roms/PORTS"};
+/* Port scripts carry blocks that only work on stock, and PICO-8's settings
+ * hold stock's paths */
+static const char *const LEFT_BEHIND[] = {"Roms/PORTS", ".userdata/mlp1/pico8/config.txt"};
 
-static void walk(nc_list *l, const char *root, const char *rel) {
-    char path[PATH_MAX], sub[PATH_MAX];
+static bool left_behind(const char *rel) {
     for (size_t i = 0; i < sizeof LEFT_BEHIND / sizeof *LEFT_BEHIND; i++)
-        if (strcasecmp(rel, LEFT_BEHIND[i]) == 0) return;
+        if (strcasecmp(rel, LEFT_BEHIND[i]) == 0) return true;
+    return false;
+}
+
+void nc_list_tree(nc_list *l, const char *root, const char *rel) {
+    char path[PATH_MAX], sub[PATH_MAX];
     DIR *d = opendir(nc_path(path, sizeof path, "%s/%s", root, rel));
     if (!d) {
         if (errno != ENOENT) nc_say("skip\t%s\t%s", rel, strerror(errno));
@@ -55,9 +60,9 @@ static void walk(nc_list *l, const char *root, const char *rel) {
         struct stat st;
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0 || strncmp(e->d_name, "._", 2) == 0 ||
             strcmp(e->d_name, ".DS_Store") == 0) continue;
-        if (snprintf(sub, sizeof sub, "%s/%s", rel, e->d_name) >= (int)sizeof sub) continue;
+        if (snprintf(sub, sizeof sub, "%s/%s", rel, e->d_name) >= (int)sizeof sub || left_behind(sub)) continue;
         if (fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW)) nc_say("skip\t%s\t%s", sub, strerror(errno));
-        else if (S_ISDIR(st.st_mode)) walk(l, root, sub);
+        else if (S_ISDIR(st.st_mode)) nc_list_tree(l, root, sub);
         else if (S_ISREG(st.st_mode)) nc_list_add(l, nc_path(path, sizeof path, "%s/%s", root, sub), sub, st.st_size, st.st_mtime);
         nc_check_stop();
     }
@@ -69,7 +74,7 @@ static void walk(nc_list *l, const char *root, const char *rel) {
 }
 
 void nc_list_folders(nc_list *l, const char *root) {
-    for (size_t i = 0; i < sizeof FOLDERS / sizeof *FOLDERS; i++) walk(l, root, FOLDERS[i]);
+    for (size_t i = 0; i < sizeof FOLDERS / sizeof *FOLDERS; i++) nc_list_tree(l, root, FOLDERS[i]);
 }
 
 /* Lines of "source<TAB>destination", for what a plain copy doesn't cover */

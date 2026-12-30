@@ -9,7 +9,7 @@ LOCK = $(shell python3 -c 'import json;print(json.load(open("release-lock.json")
 IMAGE ?= $(call LOCK,mlp1_toolchain_image)
 CATASTROPHE_DIR ?= $(abspath ../Catastrophe)
 IN = docker run --rm -v "$(CURDIR)":/w -w /w $(IMAGE)
-ENGINE = src/main.c src/card.c src/disk.c src/image.c src/table.c src/copy.c src/ipc.c
+ENGINE = src/main.c src/card.c src/disk.c src/image.c src/table.c src/copy.c src/saves.c src/ipc.c
 CC_ENGINE = aarch64-buildroot-linux-gnu-gcc -std=gnu11 -O2 -Wall -Wextra -Werror -D_FILE_OFFSET_BITS=64 -static \
 	-Ibuild/tools/include $(1) $(ENGINE) -o $(2) -Lbuild/tools/lib -llzma -lcrypto -lpthread
 
@@ -21,7 +21,8 @@ build/test/body.json:
 test: build/newcard-engine-test build/test/body.json
 	docker build -q -t newcard-test test > /dev/null
 	test/run.sh "full keep" "cuts:prepared cuts:cleared cuts:half-image" "cuts:image cuts:formatted cuts:half-copy" \
-		"cuts:copied cuts:checked cuts:commit-tail" "cuts:commit-loader cuts:commit-table stop" "card files bad hidden" "random:1 random:2"
+		"cuts:copied cuts:checked cuts:commit-tail" "cuts:commit-loader cuts:commit-table stop" "card files bad hidden" "random:1 random:2" \
+		"moved states old_full" "moved_keep saturn"
 
 .PHONY: engine test test-ui test-stock package-platform package-mlp1 package-smoke clean
 engine: build/newcard-engine
@@ -65,7 +66,7 @@ build/newcard-linux build/newcard-linux-mlp1: src/app.c src/ipc.c src/nc.h test/
 		$$(pkg-config --cflags --libs sdl2 SDL2_ttf SDL2_image) -lm -lpthread'
 UI = docker run --rm -v "$(CURDIR)":/w -e NAME=1 -e APP=newcard-linux$(1) newcard-ui python3 -u /w/test/ui.py
 test-ui: build/newcard-linux build/newcard-linux-mlp1
-	@mkdir -p build/ui; for c in path stop cards refuse term; do \
+	@mkdir -p build/ui; for c in path stop cards refuse term states; do \
 		$(call UI,) $$c > build/ui/$$c.log 2>&1 & pids="$$pids $$!"; done; \
 	$(call UI,-mlp1) device > build/ui/device.log 2>&1 & pids="$$pids $$!"; \
 	bad=0; for p in $$pids; do wait $$p || bad=1; done; cat build/ui/*.log; exit $$bad

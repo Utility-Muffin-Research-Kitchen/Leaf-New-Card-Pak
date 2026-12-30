@@ -149,17 +149,18 @@ static card read_card(void) {
 typedef struct {
     bool ok, have_image, have_leaf;
     unsigned long long files, bytes, need_copy, need_keep;
-    int base_seconds, copy_seconds;
+    int base_seconds, copy_seconds, to_old, lost_states;
 } plan;
 
 static int read_plan(void *into) {
     plan *p = into;
-    char line[512], *f[9];
+    char line[512], *f[11];
     const char *argv[] = {engine, "size", "--leaf", leaf_root, "--pair", pair, "--state", state, NULL};
-    if (!ask(argv, "size", NULL, line, sizeof line, f, 9)) return 1;
+    if (!ask(argv, "size", NULL, line, sizeof line, f, 11)) return 1;
     *p = (plan){.ok = true, .files = strtoull(f[1], NULL, 10), .bytes = strtoull(f[2], NULL, 10),
                 .need_copy = strtoull(f[3], NULL, 10), .need_keep = strtoull(f[4], NULL, 10), .base_seconds = atoi(f[5]),
-                .copy_seconds = atoi(f[6]), .have_image = atoi(f[7]), .have_leaf = atoi(f[8])};
+                .copy_seconds = atoi(f[6]), .have_image = atoi(f[7]), .have_leaf = atoi(f[8]),
+                .to_old = atoi(f[9]), .lost_states = atoi(f[10])};
     return 0;
 }
 
@@ -362,7 +363,7 @@ static answer choose(card *c, const plan *p, bool *copy, bool *chosen) {
 }
 
 /* Hold A for three seconds. An unfinished card goes on with one press */
-static bool confirm_erase(const card *c, bool copy) {
+static bool confirm_erase(const card *c, const plan *p, bool copy) {
     char text[600], size[32], used[32];
     size_text(c->bytes, size, sizeof size);
     size_text(c->used, used, sizeof used);
@@ -373,7 +374,9 @@ static bool confirm_erase(const card *c, bool copy) {
     else if (strcmp(c->holds, "blank") != 0 && strcmp(c->holds, "empty") != 0)
         n += snprintf(text + n, sizeof text - (size_t)n, " Everything on it will be gone.");
     snprintf(text + n, sizeof text - (size_t)n, "\n\n%s",
-             copy ? "Your old card stays as it is." : "Your games and saves stay on your old card.");
+             copy ? "Your old card stays as it is."
+             : p->to_old ? "Your games and saves stay on your old card. Some saves get a copy there, where Leaf 1.0 looks for them."
+                         : "Your games and saves stay on your old card.");
     cat_footer_item footer[] = {
         {.button = CAT_BTN_B, .label = "Back"},
         {.button = CAT_BTN_A, .label = "Hold to Erase", .is_confirm = true},
@@ -503,7 +506,7 @@ static bool swap_cards(made how, int skipped) {
     int n = snprintf(text, sizeof text, "Your new card is ready.\n\nTurn off and take both cards out. Put the new card in the main slot%s.",
                      how == COPIED ? " and keep your old card as a backup" : how == KEPT ? " and your old card in the second" : "");
     if (skipped)
-        n += snprintf(text + n, sizeof text - (size_t)n, "\n\n%d %s couldn't be read and %s only on your old card.", skipped,
+        n += snprintf(text + n, sizeof text - (size_t)n, "\n\n%d %s couldn't be copied and %s only on your old card.", skipped,
                       skipped == 1 ? "file" : "files", skipped == 1 ? "is" : "are");
     if (older_stock())
         snprintf(text + n, sizeof text - (size_t)n, "\n\nUpdate your device's own system first. Without that, it may not start from the new card.");
@@ -547,6 +550,18 @@ static void missing_files(const plan *p, char *out, size_t size) {
              p->have_image || p->have_leaf ? "one more file" : "two files", names, p->have_image || p->have_leaf ? "it" : "them");
 }
 
+/* Leaf 1.0 has other emulators for these. False: the user leaves, to save first */
+static bool saved_in_games(int lost) {
+    static const char *const NAMES[] = {"", "DS", "Dreamcast", "DS and Dreamcast", "Saturn", "DS and Saturn", "Dreamcast and Saturn",
+                                        "DS, Dreamcast and Saturn"};
+    char text[400];
+    if (!(lost &= 7)) return true;
+    snprintf(text, sizeof text,
+             "Your save states of %s games don't work in Leaf 1.0.\n\nSaves you make inside a game do. If you haven't saved that way yet, do it before you go on.",
+             NAMES[lost]);
+    return message(text, "Exit", "Next");
+}
+
 static void app(void) {
     char text[1200];
     if (access("/etc/xylem", F_OK) == 0) {
@@ -572,14 +587,16 @@ static void app(void) {
         return;
     }
     if (!message("Make a card with Leaf 1.0 in the second slot, with your games and saves on it.\n\n"
-                 "Settings, accounts, Wi-Fi and ports don't move yet. You set those up again on the new card.", "Exit", "Next"))
+                 "Ports don't move, and neither do their saves. Install PortMaster and your ports again on the new card.\n\n"
+                 "Settings, accounts and Wi-Fi don't move either. Set those up again too.", "Exit", "Next") ||
+        !saved_in_games(p.lost_states))
         return;
     bool copy = true, chosen = false;
     while (!stop_requested) {
         if (!c.there && !wait_for_card(&c)) return;
         answer a = choose(&c, &p, &copy, &chosen);
         if (a == LEAVE) return;
-        if (a == AGAIN || !confirm_erase(&c, copy)) continue;
+        if (a == AGAIN || !confirm_erase(&c, &p, copy)) continue;
         outcome o = make(&c, copy);
         if (o.done) {
             swap_cards(copy ? COPIED : KEPT, o.skipped);

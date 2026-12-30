@@ -46,7 +46,7 @@ else:
 """ % str(T)
 
 FILES = "card\tcid-1-2\t127865454592\tSD128\tfiles\t23400000000"
-SIZE = "size\t9468\t41800000000\t46000000000\t3700000000\t119\t3452\t1\t1"
+SIZE = "size\t9468\t41800000000\t46000000000\t3700000000\t119\t3452\t1\t1\t0\t0"
 PAIR = "image\txylem-mlp1.img.xz\t-\t1\tab\t1\nleaf\tLeaf-1.0.0-xylem-mlp1.zip\t-\t1\tab\t1\n"
 
 
@@ -228,8 +228,8 @@ def case_cards():
 
 def case_refuse():
     """Reasons not to start"""
-    for name, k in (("old-leaf", {"release": '{"version": "0.13.2"}'}), ("no-files", {"size": SIZE[:-3] + "0\t0"}),
-                    ("one-file", {"size": SIZE[:-3] + "1\t0"}), ("finished", {"card": FILES.replace("files", "finished")})):
+    for name, k in (("old-leaf", {"release": '{"version": "0.13.2"}'}), ("no-files", {"size": SIZE[:-7] + "0\t0\t0\t0"}),
+                    ("one-file", {"size": SIZE[:-7] + "1\t0\t0\t0"}), ("finished", {"card": FILES.replace("files", "finished")})):
         a = App(**k)
         time.sleep(0.5)
         a.shot(f"refuse-{name}")
@@ -240,6 +240,25 @@ def case_refuse():
     a = App()
     a.p.send_signal(signal.SIGTERM)
     ok("SIGTERM closes the app", a.ended() == 0, a.p.poll())
+    a.close()
+
+
+def case_states():
+    """Save states that Leaf 1.0 can't load, and saves that Keep adds"""
+    a = App(size=SIZE[:-3] + "3\t7")
+    a.key("a", wait=1)
+    a.shot("states")
+    a.key("b", wait=1)
+    ok("Exit closes the app, to save first", a.ended() == 0 and not a.makes(), a.p.poll())
+    a.close()
+    a = App(size=SIZE[:-3] + "3\t4")
+    a.key("a", wait=1)
+    a.shot("states-saturn")
+    a.key("a", wait=1)
+    a.key("Right", "a")
+    a.shot("erase-keep-adds")
+    a.hold(3.4)
+    ok("Next goes on", len(a.makes()) == 1 and "--copy" not in a.makes()[0], a.makes())
     a.close()
 
 

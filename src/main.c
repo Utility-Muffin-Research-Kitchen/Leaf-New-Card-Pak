@@ -370,19 +370,31 @@ static unsigned long long needed(const nc_list *list, const payload *leaf) {
     return n + n / 20;
 }
 
-/* size: what a copy takes, for the screen that offers it */
+static double seconds(const nc_list *l) {
+    return (double)l->bytes / RATE_COPY + (double)l->n / RATE_FILES + (double)l->bytes / RATE_CHECK;
+}
+
+/* size: what a copy takes, for the screen that offers it, how many files Keep
+ * adds to the old card, and which save states come to nothing */
 static int say_size(const char *leaf_root, const char *pair) {
     nc_list list = {0};
     payload image, leaf;
     read_pair(pair, &image, &leaf);
     nc_list_folders(&list, leaf_root);
-    nc_list none = {0};
+    nc_list own = {0}, moved = {0};
+    int lost = nc_lost_states(&list, leaf_root);
+    nc_list_own(&own, leaf_root);
+    nc_list_moved(&moved, &list, NULL);
+    size_t to_old = moved.n;
+    nc_list_drastic(&moved, &list, leaf_root);
+    nc_list_join(&list, &moved);
+    nc_list_join(&list, &own);
     /* 2384 MiB: where LEAF starts; the exact place comes from the image */
     unsigned long long before = 2385 * MIB;
-    nc_say("size\t%zu\t%llu\t%llu\t%llu\t%d\t%d\t%d\t%d", list.n, list.bytes, before + needed(&list, &leaf),
-           before + needed(&none, &leaf), (int)(((double)image.unpacked / RATE_IMAGE + (double)image.unpacked / RATE_BACK) + 30),
-           (int)((double)list.bytes / RATE_COPY + (double)list.n / RATE_FILES + (double)list.bytes / RATE_CHECK),
-           find_payload(&image, leaf_root), find_payload(&leaf, leaf_root));
+    nc_say("size\t%zu\t%llu\t%llu\t%llu\t%d\t%d\t%d\t%d\t%zu\t%d", list.n, list.bytes, before + needed(&list, &leaf),
+           before + needed(&own, &leaf), (int)((double)image.unpacked / RATE_IMAGE + (double)image.unpacked / RATE_BACK + 30 + seconds(&own)),
+           (int)(seconds(&list) - seconds(&own)),
+           find_payload(&image, leaf_root), find_payload(&leaf, leaf_root), to_old, lost);
     return 0;
 }
 
@@ -441,7 +453,15 @@ static int make_card(const char *leaf_root, const char *id, const char *pair, bo
     if (!find_payload(&image, leaf_root)) nc_fail("files", "%s isn't there", image.name);
     if (!find_payload(&leaf, leaf_root)) nc_fail("files", "%s isn't there", leaf.name);
     nc_list list = {0};
-    if (copy) nc_list_folders(&list, leaf_root);
+    nc_list games = {0}, moved = {0};
+    nc_list_folders(&games, leaf_root);
+    nc_list_moved(&moved, &games, nc_state);
+    if (copy) {
+        nc_list_drastic(&moved, &games, leaf_root);
+        nc_list_join(&list, &games);
+        nc_list_join(&list, &moved);
+    }
+    nc_list_own(&list, leaf_root);
     if (extra) nc_list_read(&list, extra);
     char empty[1024];
     nc_path(empty, sizeof empty, "%s/empty", nc_state);
@@ -569,6 +589,10 @@ static int make_card(const char *leaf_root, const char *id, const char *pair, bo
     nc_check_stop();
     if (nc_has_partitions(card.dev) || nc_mounts(card.dev, false)) nc_fail("newcard", "something else opened the new card");
 
+    /* With Keep, 1.0 looks for the games' saves on the old card */
+    size_t skipped = copy ? 0 : nc_add_to_old(&moved, leaf_root);
+    nc_cut("moved");
+
     /* 8. The start of the card. From here on a stop waits */
     nc_say("step\tfinish");
     nc_commit(disk, head, table_file, card.sectors);
@@ -577,8 +601,12 @@ static int make_card(const char *leaf_root, const char *id, const char *pair, bo
     job_write(&now);
     unlink(journal);
     unlink(empty);
-    size_t skipped = 0;
-    for (size_t i = 0; i < list.n; i++) skipped += list.v[i].skipped;
+    unlink(nc_path(empty, sizeof empty, "%s/saturn.bin", nc_state));
+    size_t files = list.n - 2;
+    for (size_t i = 0; i < list.n; i++) {
+        skipped += list.v[i].skipped;
+        files -= list.v[i].skipped;
+    }
     signal(SIGTERM, SIG_IGN);
     signal(SIGINT, SIG_IGN);
     signal(SIGHUP, SIG_IGN);
@@ -589,7 +617,7 @@ static int make_card(const char *leaf_root, const char *id, const char *pair, bo
     if (chdir("/")) {}
     mlockall(MCL_CURRENT); /* the old card may come out first, with this program on it */
     nc_say("progress\t1000\t0");
-    nc_say("done\t%zu\t%zu", list.n - 2 - skipped, skipped);
+    nc_say("done\t%zu\t%zu", files, skipped);
     close(1);
     /* Keep the lock until the card comes out or the unit goes off: stock would
      * mount the new card's partitions, boot partition included. */
