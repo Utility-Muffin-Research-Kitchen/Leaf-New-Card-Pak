@@ -24,7 +24,7 @@ const char *nc_tools = ".", *nc_state = "/tmp";
 
 static FILE *log_file;
 static double began;
-static char mount_dir[64], table_file[64], lease[80];
+static char mount_dir[64], table_file[64], saturn_file[64], lease[80];
 static bool mounted;
 static int loop_fd = -1;
 static pthread_mutex_t out_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -106,6 +106,7 @@ static void clean_up(void) {
     nc_copy_abandon();
     let_go();
     if (table_file[0]) unlink(table_file);
+    if (saturn_file[0]) unlink(saturn_file);
     if (lease[0]) {
         char ask[200], reply[1024];
         snprintf(ask, sizeof ask, "{\"type\":\"suspend-inhibit-release\",\"token\":\"%s\"}", lease);
@@ -198,7 +199,7 @@ void nc_power(bool starting) {
             nc_log("waiting: battery at %d%%", level);
             nc_say("pause\tbattery");
         }
-        nc_check_stop();
+        if (nc_stop) return; /* the copy ends its other thread first */
         sleep(2);
     }
 }
@@ -304,7 +305,7 @@ static bool find_payload(payload *p, const char *leaf_root) {
 }
 
 /* What an earlier run left, so this one can go on with it */
-typedef struct { char card[192], image[65], body[65], from[64], leaf[64], done[192]; } job; /* done: its id then */
+typedef struct { char card[192], image[65], body[65], from[64], leaf[64], copy[4], done[192]; } job; /* done: its id then */
 
 static void job_file(char *path, size_t size) { nc_path(path, size, "%s/job", nc_state); }
 
@@ -320,7 +321,7 @@ static bool job_read(job *j) {
         if (!v) continue;
         *v++ = '\0';
 #define FIELD(n) if (strcmp(line, #n) == 0) snprintf(j->n, sizeof j->n, "%s", v)
-        FIELD(card); FIELD(image); FIELD(body); FIELD(from); FIELD(leaf); FIELD(done);
+        FIELD(card); FIELD(image); FIELD(body); FIELD(from); FIELD(leaf); FIELD(copy); FIELD(done);
 #undef FIELD
     }
     fclose(f);
@@ -333,8 +334,8 @@ static void job_write(const job *j) {
     nc_path(tmp, sizeof tmp, "%s.new", path);
     FILE *f = fopen(tmp, "w");
     if (!f) nc_fail("oldcard", "can't write %s: %s", tmp, strerror(errno));
-    fprintf(f, "card=%s\nimage=%s\nbody=%s\nfrom=%s\nleaf=%s\ndone=%s\n", j->card, j->image, j->body, j->from, j->leaf,
-            j->done);
+    fprintf(f, "card=%s\nimage=%s\nbody=%s\nfrom=%s\nleaf=%s\ncopy=%s\ndone=%s\n", j->card, j->image, j->body, j->from, j->leaf,
+            j->copy, j->done);
     if (fflush(f) || fsync(fileno(f)) || fclose(f) || rename(tmp, path))
         nc_fail("oldcard", "can't write %s: %s", path, strerror(errno));
 }
@@ -351,11 +352,15 @@ static int say_card(const char *leaf_root) {
     }
     nc_describe_card(&card, holds, sizeof holds, &used);
     job j;
+    bool keep = false; /* what an unfinished one was for */
     if (job_read(&j) && nc_same_card(j.card, &card)) {
         if (strcmp(j.done, card.id) == 0) snprintf(holds, sizeof holds, "finished");
-        else if (!j.done[0] && strcmp(holds, "blank") == 0) snprintf(holds, sizeof holds, "unfinished");
+        else if (!j.done[0] && strcmp(holds, "blank") == 0) {
+            snprintf(holds, sizeof holds, "unfinished");
+            keep = strcmp(j.copy, "0") == 0;
+        }
     }
-    nc_say("card\t%s\t%llu\t%s\t%s\t%llu\t%d", card.id, card.sectors * 512, card.name, holds, used, card.slow);
+    nc_say("card\t%s\t%llu\t%s\t%s\t%llu\t%d\t%d", card.id, card.sectors * 512, card.name, holds, used, card.slow, keep);
     return 0;
 }
 
@@ -370,6 +375,12 @@ static unsigned long long needed(const nc_list *list, const payload *leaf) {
     return n + n / 20;
 }
 
+/* The smallest card with that much room. LEAF starts at 2384 MiB and is a whole
+ * number of them, with the table's copy after it */
+static unsigned long long card_for(unsigned long long bytes) {
+    return 2386 * MIB + ((bytes + 4 * MIB) / (NC_CLUSTER - 5) + 1) * NC_CLUSTER;
+}
+
 static double seconds(const nc_list *l) {
     return (double)l->bytes / RATE_COPY + (double)l->n / RATE_FILES + (double)l->bytes / RATE_CHECK;
 }
@@ -381,19 +392,18 @@ static int say_size(const char *leaf_root, const char *pair) {
     payload image, leaf;
     read_pair(pair, &image, &leaf);
     nc_list_folders(&list, leaf_root);
-    nc_list own = {0}, moved = {0};
+    nc_list own = {0}, keep = {0}, moved = {0};
     int lost = nc_lost_states(&list, leaf_root);
-    nc_list_own(&own, leaf_root);
+    nc_list_own(&own, leaf_root, false);
+    nc_list_own(&keep, leaf_root, true);
     nc_list_moved(&moved, &list, NULL);
     size_t to_old = moved.n;
     nc_list_drastic(&moved, &list, leaf_root);
     nc_list_join(&list, &moved);
     nc_list_join(&list, &own);
-    /* 2384 MiB: where LEAF starts; the exact place comes from the image */
-    unsigned long long before = 2385 * MIB;
-    nc_say("size\t%zu\t%llu\t%llu\t%llu\t%d\t%d\t%d\t%d\t%zu\t%d", list.n, list.bytes, before + needed(&list, &leaf),
-           before + needed(&own, &leaf), (int)((double)image.unpacked / RATE_IMAGE + (double)image.unpacked / RATE_BACK + 30 + seconds(&own)),
-           (int)(seconds(&list) - seconds(&own)),
+    nc_say("size\t%zu\t%llu\t%llu\t%llu\t%d\t%d\t%d\t%d\t%zu\t%d", list.n, list.bytes, card_for(needed(&list, &leaf)),
+           card_for(needed(&keep, &leaf)), (int)((double)image.unpacked / RATE_IMAGE + (double)image.unpacked / RATE_BACK + 30 + seconds(&keep)),
+           (int)(seconds(&list) - seconds(&keep)),
            find_payload(&image, leaf_root), find_payload(&leaf, leaf_root), to_old, lost);
     return 0;
 }
@@ -455,14 +465,17 @@ static int make_card(const char *leaf_root, const char *id, const char *pair, bo
     nc_list list = {0};
     nc_list games = {0}, moved = {0};
     nc_list_folders(&games, leaf_root);
-    nc_list_moved(&moved, &games, nc_state);
+    nc_path(saturn_file, sizeof saturn_file, "/tmp/newcard-saturn-%d", (int)getpid()); /* the old card may be full */
+    nc_list_moved(&moved, &games, saturn_file);
     if (copy) {
         nc_list_drastic(&moved, &games, leaf_root);
         nc_list_join(&list, &games);
         nc_list_join(&list, &moved);
     }
-    nc_list_own(&list, leaf_root);
+    nc_list_own(&list, leaf_root, !copy);
     if (extra) nc_list_read(&list, extra);
+    nc_list_twins(&list);
+    unsigned long long need = needed(&list, &leaf); /* as in say_size: the zip isn't in the list yet */
     char empty[1024];
     nc_path(empty, sizeof empty, "%s/empty", nc_state);
     int fd = open(empty, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -486,7 +499,7 @@ static int make_card(const char *leaf_root, const char *id, const char *pair, bo
     nc_path(table_file, sizeof table_file, "/tmp/newcard-table-%d", (int)getpid());
     if (card.sectors * 512 < (unsigned long long)image.unpacked + 1024 * MIB) nc_fail("small", "the card is too small");
     nc_table(head, card.sectors, table_file, &start, &len);
-    if (leaf_room(len) < needed(&list, &leaf)) nc_fail("small", "%llu bytes needed, %llu there", needed(&list, &leaf), leaf_room(len));
+    if (leaf_room(len) < need) nc_fail("small", "%llu bytes needed, %llu there", need, leaf_room(len));
     nc_cut("prepared");
     nc_check_stop();
 
@@ -514,6 +527,7 @@ static int make_card(const char *leaf_root, const char *id, const char *pair, bo
     snprintf(now.image, sizeof now.image, "%s", image.sha);
     snprintf(now.from, sizeof now.from, "%s", card.from);
     snprintf(now.leaf, sizeof now.leaf, "%llu+%llu", start, len);
+    snprintf(now.copy, sizeof now.copy, "%d", copy);
     bool go_on = job_read(&j) && nc_same_card(j.card, &card) && strcmp(j.image, now.image) == 0 && j.body[0] &&
                  strcmp(j.from, now.from) == 0 && strcmp(j.leaf, now.leaf) == 0;
     if (go_on) {
@@ -532,7 +546,8 @@ static int make_card(const char *leaf_root, const char *id, const char *pair, bo
         char path[1024];
         const char *fsck[] = {nc_path(path, sizeof path, "%s/fsck.exfat", nc_tools), "-y", loop, NULL};
         go_on = nc_run(fsck, NULL, NULL, 0) <= 1;
-        if (!go_on) {
+        if (go_on) job_write(&now); /* the choice may be another one */
+        else {
             close(loop_fd);
             loop_fd = -1;
         }
@@ -601,7 +616,6 @@ static int make_card(const char *leaf_root, const char *id, const char *pair, bo
     job_write(&now);
     unlink(journal);
     unlink(empty);
-    unlink(nc_path(empty, sizeof empty, "%s/saturn.bin", nc_state));
     size_t files = list.n - 2;
     for (size_t i = 0; i < list.n; i++) {
         skipped += list.v[i].skipped;

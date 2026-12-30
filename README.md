@@ -46,15 +46,15 @@ Some saves also get a copy where Leaf 1.0 looks for them:
 | PSP | Copies your saves and save states |
 | PICO-8 | Copies everything but `config.txt`, which holds paths of the old system |
 | DS | Copies DraStic's saves to `Saves/NDS` |
-| Dreamcast | Copies your VMUs to `BIOS/dc/flycastrophe` |
+| Dreamcast | Copies your VMUs from `Saves/Flycast` or `BIOS/dc` to `BIOS/dc/flycastrophe`. If a VMU is in both, the newest one with saves in it goes |
 | Saturn | Puts the saves of both YabaSanshiro emulators together in `Saves/YabaSanshiro/backup.bin`. If both have a save of the same game, the newest stays |
 | Nintendo 64 | Copies Mupen64Plus Next's saves to `Saves/arqN64` |
 | Files right in `Saves` or `States` | Copies them to the folder of the emulator they belong to |
 
 A save that's already in the new place stays as it is, except in the Saturn's file.
 
-With **Keep on Old Card**, only the PSP and PICO-8 saves go to the new card. The
-others get their copy on your old card, because that's where Leaf 1.0 looks for
+With **Keep on Old Card**, only the PSP and PICO-8 saves go to the new card, with
+PICO-8's own files from `BIOS/PICO8`. The others get their copy on your old card, because that's where Leaf 1.0 looks for
 the saves of games on it. DraStic's saves don't need one there: DSperate finds
 them by itself. Nothing gets removed from your old card. If your old card already had
 a `Saves/YabaSanshiro/backup.bin`, it stays beside the new one as
@@ -81,7 +81,8 @@ press **X** on it, choose **Core**, and pick **YabaSanshiro Standalone** or
 
 The new card doesn't start until it's finished. Put both cards back in, open
 **New Card** again and choose **Go On**. Files that are already there don't get
-copied again.
+copied again, and New Card remembers if you chose to keep your games on your old
+card.
 
 ## New Card asks for a charger that's connected
 
@@ -92,6 +93,10 @@ charge it at all.
 
 New Card leaves them out and tells you how many. They're still on your old card.
 `.userdata/mlp1/newcard/engine.log` on your old card names them.
+
+If your old card is formatted as ext4, it can hold two files whose names differ
+only in upper and lower case, such as `Mario.png` and `mario.png`. The new card
+can't, so only one of them gets copied.
 
 ## Build
 

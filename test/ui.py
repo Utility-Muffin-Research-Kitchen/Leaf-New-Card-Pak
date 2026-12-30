@@ -228,7 +228,7 @@ def case_cards():
 
 def case_refuse():
     """Reasons not to start"""
-    for name, k in (("old-leaf", {"release": '{"version": "0.13.2"}'}), ("no-files", {"size": SIZE[:-7] + "0\t0\t0\t0"}),
+    for name, k in (("old-leaf", {"release": '{"version": "0.13.2"}'}), ("old-leaf-v", {"release": '{"version": "v0.13.2"}'}), ("no-files", {"size": SIZE[:-7] + "0\t0\t0\t0"}),
                     ("one-file", {"size": SIZE[:-7] + "1\t0\t0\t0"}), ("finished", {"card": FILES.replace("files", "finished")})):
         a = App(**k)
         time.sleep(0.5)
@@ -236,6 +236,8 @@ def case_refuse():
         a.key(*(["b", "b"] if name == "finished" else ["b"]), wait=1) # Not Now, then Exit
         ok(f"{name}: the app closes", a.ended() == 0, a.p.poll())
         ok(f"{name}: nothing was made", not a.makes())
+        if name.startswith("old-leaf"):
+            ok(f"{name}: the first thing it says", a.calls() == [], a.calls())
         a.close()
     a = App()
     a.p.send_signal(signal.SIGTERM)
@@ -259,6 +261,34 @@ def case_states():
     a.shot("erase-keep-adds")
     a.hold(3.4)
     ok("Next goes on", len(a.makes()) == 1 and "--copy" not in a.makes()[0], a.makes())
+    a.close()
+
+
+def case_goon():
+    """An unfinished card for Keep goes on as one. And a card that is too small for that"""
+    a = App(card="card\tcid-1-2\t127865454592\tSD128\tunfinished\t0\t1\t1", size=SIZE[:-3] + "3\t0")
+    a.key("a", wait=1)
+    a.shot("go-on-choose")
+    a.key("a")
+    a.shot("go-on-keep")
+    a.key("a", wait=1)
+    ok("goes on with Keep", len(a.makes()) == 1 and "--copy" not in a.makes()[0], a.makes())
+    a.close()
+    a = App(card="card\tcid-1-2\t127865454592\tSD128\tunfinished\t0\t1\t0")
+    a.key("a", wait=1)
+    a.key("a")
+    a.shot("go-on-copy")
+    a.key("a", wait=1)
+    ok("goes on with Copy", len(a.makes()) == 1 and "--copy" in a.makes()[0], a.makes())
+    a.close()
+    a = App(card=FILES.replace("127865454592", "31914983424"), size=SIZE.replace("3700000000", "33700000000"))
+    a.key("a", wait=1)
+    a.shot("too-small-for-keep")
+    a.key("a")
+    a.shot("too-much-for-keep")
+    a.key("a")
+    a.hold(3.4)
+    ok("too small for either: nothing was made", not a.makes(), a.makes())
     a.close()
 
 

@@ -126,13 +126,14 @@ typedef struct {
     char why[32], id[192], name[16], holds[32];
     unsigned long long bytes, used;
     int slow; /* everything takes this many times longer */
+    bool kept; /* unfinished, and the games were to stay on the old card */
 } card;
 
 static card read_card(void) {
     card c = {0};
-    char line[512], *f[7];
+    char line[512], *f[8];
     const char *argv[] = {engine, "card", "--leaf", leaf_root, "--state", state, NULL};
-    if (!ask(argv, "card", "none", line, sizeof line, f, 7)) snprintf(c.why, sizeof c.why, "engine");
+    if (!ask(argv, "card", "none", line, sizeof line, f, 8)) snprintf(c.why, sizeof c.why, "engine");
     else if (strcmp(f[0], "none") == 0) snprintf(c.why, sizeof c.why, "%s", f[1]);
     else {
         c.there = true;
@@ -142,6 +143,7 @@ static card read_card(void) {
         snprintf(c.holds, sizeof c.holds, "%s", f[4]);
         c.used = strtoull(f[5], NULL, 10);
         c.slow = atoi(f[6]) > 1 ? atoi(f[6]) : 1;
+        c.kept = atoi(f[7]);
     }
     return c;
 }
@@ -303,8 +305,8 @@ static answer choose(card *c, const plan *p, bool *copy, bool *chosen) {
     char name[64], size[32], holds[64], space[64], needs[32], takes[32], about[48];
     snprintf(name, sizeof name, "%s, %s", c->name, size_text(c->bytes, size, sizeof size));
     holds_text(c, holds, sizeof holds);
-    bool fits = p->need_copy <= c->bytes;
-    if (!*chosen) *copy = fits;
+    bool copy_fits = p->need_copy <= c->bytes, keep_fits = p->need_keep <= c->bytes;
+    if (!*chosen) *copy = copy_fits && !c->kept;
     cat_option card_row[] = {{.label = name, .value = ""}}, holds_row[] = {{.label = holds, .value = ""}};
     cat_option games_row[] = {{.label = "Copy to New Card", .value = "copy"}, {.label = "Keep on Old Card", .value = "keep"}};
     cat_option space_row[] = {{.label = space, .value = ""}}, time_row[] = {{.label = about, .value = ""}};
@@ -320,8 +322,8 @@ static answer choose(card *c, const plan *p, bool *copy, bool *chosen) {
         {.button = CAT_BTN_A, .label = "Next", .is_confirm = true},
     };
     while (!stop_requested) {
-        snprintf(space, sizeof space, "%s%s", size_text(*copy ? p->need_copy : p->need_keep, needs, sizeof needs),
-                 *copy && !fits ? ", too much" : "");
+        bool fits = *copy ? copy_fits : keep_fits;
+        snprintf(space, sizeof space, "%s%s", size_text(*copy ? p->need_copy : p->need_keep, needs, sizeof needs), fits ? "" : ", too much");
         snprintf(about, sizeof about, "About %s", time_text(c->slow * (p->base_seconds + (*copy ? p->copy_seconds : 0)), takes, sizeof takes));
         cat_options_list_opts opts = {
             .title = "New Card",
@@ -349,11 +351,10 @@ static answer choose(card *c, const plan *p, bool *copy, bool *chosen) {
             continue;
         }
         if (rc != CAT_OK || result.action != CAT_ACTION_CONFIRMED) return LEAVE;
-        if (*copy && !fits) {
+        if (!fits) {
             char text[400];
-            snprintf(text, sizeof text,
-                     "Your games and saves need a card of %s, and this one holds %s.\n\nKeep them on your old card, or put in a bigger one.",
-                     needs, size);
+            snprintf(text, sizeof text, "Your %s saves need a card of %s, and this one holds %s.\n\n%s", *copy ? "games and" : "PSP and PICO-8",
+                     needs, size, *copy && keep_fits ? "Keep them on your old card, or put in a bigger one." : "Put in a bigger one.");
             message(text, NULL, "OK");
             continue;
         }
@@ -367,16 +368,19 @@ static bool confirm_erase(const card *c, const plan *p, bool copy) {
     char text[600], size[32], used[32];
     size_text(c->bytes, size, sizeof size);
     size_text(c->used, used, sizeof used);
-    if (strcmp(c->holds, "unfinished") == 0)
-        return message("This card isn't finished yet.\n\nGo on with it? Keep the charger connected and both cards in.", "Back", "Go On");
+    const char *stay = p->to_old ? "Your games and saves stay on your old card. Some saves get a copy there, where Leaf 1.0 looks for them."
+                                 : "Your games and saves stay on your old card.";
+    if (strcmp(c->holds, "unfinished") == 0) {
+        snprintf(text, sizeof text, "This card isn't finished yet. Go on with it?\n\n%s\n\nKeep the charger connected and both cards in.",
+                 copy ? "Your games and saves get copied to it." : stay);
+        return message(text, "Back", "Go On");
+    }
     int n = snprintf(text, sizeof text, "Erase the card in the second slot?\n\n%s, %s.", c->name, size);
     if (c->used) n += snprintf(text + n, sizeof text - (size_t)n, " All %s on it will be gone.", used);
     else if (strcmp(c->holds, "blank") != 0 && strcmp(c->holds, "empty") != 0)
         n += snprintf(text + n, sizeof text - (size_t)n, " Everything on it will be gone.");
     snprintf(text + n, sizeof text - (size_t)n, "\n\n%s",
-             copy ? "Your old card stays as it is."
-             : p->to_old ? "Your games and saves stay on your old card. Some saves get a copy there, where Leaf 1.0 looks for them."
-                         : "Your games and saves stay on your old card.");
+             copy ? "Your old card stays as it is." : stay);
     cat_footer_item footer[] = {
         {.button = CAT_BTN_B, .label = "Back"},
         {.button = CAT_BTN_A, .label = "Hold to Erase", .is_confirm = true},
@@ -532,6 +536,7 @@ static bool leaf_is_too_old(void) {
     text[n] = '\0';
     char *v = strstr(text, "\"version\"");
     if (v) v = strchr(v + 9, '"');
+    if (v && (v[1] == 'v' || v[1] == 'V')) v++;
     return v && sscanf(v + 1, "%d.%d", &major, &minor) == 2 && major == 0 && minor < 14;
 }
 

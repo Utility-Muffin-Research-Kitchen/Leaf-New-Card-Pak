@@ -31,8 +31,9 @@ def needed(path):
 manifest = json.loads((package / "pak.json").read_text())
 store = json.loads((root / "pakrat.json").read_text())["leaf"]["packages"]
 check(len(store) == 1, "pakrat.json has more than one package")
-for ours, theirs in (("pak_version", "version"), ("min_leaf_version", "min_leaf_version"), ("platform", "platform")):
+for ours, theirs in (("pak_version", "version"), ("platform", "platform")):
     check(manifest[ours] == store[0][theirs], f"pak.json and pakrat.json differ on {ours}")
+check("min_leaf_version" not in manifest and "min_leaf_version" not in store[0], "the store doesn't take a first version with min_leaf_version")
 check(root / store[0]["package_dir"] == package and archive.name == store[0]["artifact_name"] and package.name == store[0]["install_name"], "pakrat.json names other files")
 icon = (package / "res/icon.png").read_bytes()
 check(struct.unpack(">II", icon[16:24]) == (256, 256), "the icon isn't 256x256")

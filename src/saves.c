@@ -170,6 +170,15 @@ static bool read_saturn(const char *path, unsigned char *m) {
     return got == SATURN_FILE;
 }
 
+/* As YabaSanshiro compares them: what comes after a 0 is left over from something else */
+static bool same_name(unsigned char *a, unsigned i, unsigned char *b, unsigned j) {
+    for (unsigned k = NAME; k < NAME + 11; k++) {
+        if (*at(a, i, k) != *at(b, j, k)) return false;
+        if (!*at(a, i, k)) break;
+    }
+    return true;
+}
+
 /* Puts the saves of `from` that `into` lacks, or has an older one of, in `into` */
 static bool put_together(unsigned char *into, unsigned char *from) {
     bool *used = calloc(SATURN_BLOCKS, 1), fine = used != NULL;
@@ -184,12 +193,13 @@ static bool put_together(unsigned char *into, unsigned char *from) {
     for (unsigned b = 2; fine && b < SATURN_BLOCKS; b++) {
         unsigned n = starts(from, b) ? blocks_of(from, b, v) : 0, old = 2, free = 2, i = 0;
         if (!n) continue;
-        while (old < SATURN_BLOCKS && !(starts(into, old) && memcmp(at(into, old, NAME), at(from, b, NAME), 21) == 0)) old++;
+        while (old < SATURN_BLOCKS && !(starts(into, old) && same_name(into, old, from, b))) old++;
         if (old < SATURN_BLOCKS && number(from, b, DATE) <= number(into, old, DATE)) continue;
         for (; i < n && free < SATURN_BLOCKS; free++)
             if (!used[free]) to[i++] = (uint16_t)free;
         if (i < n) continue; /* full */
-        if (old < SATURN_BLOCKS) *at(into, old, 0) = 0; /* its blocks stay unused */
+        for (; old < SATURN_BLOCKS; old++) /* a game loads the first of its name. The blocks stay unused */
+            if (starts(into, old) && same_name(into, old, from, b)) *at(into, old, 0) = 0;
         for (i = 0; i < n; i++) {
             memcpy(at(into, to[i], 0) - 1, at(from, v[i], 0) - 1, 128);
             for (unsigned k = 0; i && k < 4; k++) *at(into, to[i], k) = 0; /* only the first block starts a save */
@@ -209,7 +219,7 @@ static bool put_together(unsigned char *into, unsigned char *from) {
 
 /* 0.14's two YabaSanshiros each had a file. The one that 1.0 still has reads
  * the upper one. With both there, the file written last is the base */
-static void saturn(nc_list *to, nc_list *card, const char *state) {
+static void saturn(nc_list *to, nc_list *card, const char *file) {
     nc_item *mine = there(card, "Saves/YabaSanshiro/backup.bin"), *core = there(card, "Saves/YabaSanshiro/yabasanshiro/backup.bin");
     if (!core) return;
     if (!mine) {
@@ -227,17 +237,16 @@ static void saturn(nc_list *to, nc_list *card, const char *state) {
         memcpy(was, a, SATURN_FILE);
         if (!put_together(all, mine_last ? b : a)) nc_log("the Saturn memory written last makes no sense: both stay as they are");
         else if (memcmp(all, was, SATURN_FILE) != 0) {
-            char path[PATH_MAX] = "";
-            if (state) {
-                int fd = open(nc_path(path, sizeof path, "%s/saturn.bin", state), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (file) {
+                int fd = open(file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
                 size_t done = 0;
                 ssize_t n = 0;
                 while (fd >= 0 && done < SATURN_FILE && (n = write(fd, all + done, SATURN_FILE - done)) > 0) done += (size_t)n;
-                if (fd < 0 || done < SATURN_FILE || close(fd)) nc_fail("oldcard", "can't write %s: %s", path, strerror(errno));
+                if (fd < 0 || done < SATURN_FILE || close(fd)) nc_fail("internal", "can't write %s: %s", file, strerror(errno));
                 nc_log("two Saturn memories, put together in one");
             }
             /* The time is now, so an earlier run's copy of it doesn't pass for this one */
-            nc_list_add(to, path, mine->dst, (long long)SATURN_FILE, (long long)time(NULL));
+            nc_list_add(to, file ? file : "", mine->dst, (long long)SATURN_FILE, (long long)time(NULL));
             to->v[to->n - 1].over = true;
         }
         free(was);
@@ -246,21 +255,59 @@ static void saturn(nc_list *to, nc_list *card, const char *state) {
     free(b);
 }
 
+/* ── The Dreamcast's memory cards ─────────────────────────────────────── */
+
+/* 128 KiB in blocks of 512. The last block says where the list of files is,
+ * which goes down from there, with 16 files of 32 bytes to a block */
+static bool vmu_has_saves(const char *path) {
+    static unsigned char m[256 * 512 + 1];
+    const unsigned char *root = m + 255 * 512;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    size_t got = 0;
+    ssize_t n;
+    while (fd >= 0 && got < sizeof m && (n = read(fd, m + got, sizeof m - got)) > 0) got += (size_t)n;
+    if (fd >= 0) close(fd);
+    if (got != sizeof m - 1 || root[0] != 0x55) return false;
+    unsigned first = root[0x4a] | root[0x4b] << 8, blocks = root[0x4c] | root[0x4d] << 8;
+    for (unsigned b = 0; first < 256 && b < blocks && b <= first; b++)
+        for (unsigned i = 0; i < 16; i++)
+            if (m[(first - b) * 512 + i * 32]) return true;
+    return false;
+}
+
+/* 0.14's standalone Flycast had its own, and its RetroArch cores shared others.
+ * An emulator makes an empty one as soon as it starts, so the newest isn't
+ * always the one with the saves */
+static void vmus(nc_list *to, const nc_list *card) {
+    static const char *const FROM[] = {"Saves/Flycast", "BIOS/dc"};
+    for (int i = 0; i < 8; i++) {
+        char name[32], path[PATH_MAX];
+        const nc_item *best = NULL;
+        bool best_has = false;
+        snprintf(name, sizeof name, "vmu_save_%c%d.bin", 'A' + i / 2, 1 + i % 2);
+        for (size_t k = 0; k < sizeof FROM / sizeof *FROM; k++) {
+            const nc_item *it = there(card, nc_path(path, sizeof path, "%s/%s", FROM[k], name));
+            bool has = it && vmu_has_saves(it->src);
+            if (it && (!best || has > best_has || (has == best_has && it->mtime > best->mtime))) best = it, best_has = has;
+        }
+        if (best) also(to, card, best, "BIOS/dc/flycastrophe", name);
+    }
+}
+
 /* ── All of it ────────────────────────────────────────────────────────── */
 
 /* On the card with the games. card: what nc_list_folders found there.
- * state: where the Saturn's file is made, or NULL to only count */
-void nc_list_moved(nc_list *to, nc_list *card, const char *state) {
+ * file: where the Saturn's gets made, or NULL to only count */
+void nc_list_moved(nc_list *to, nc_list *card, const char *file) {
     const char *name;
     loose(to, card, "Saves", save_of);
     loose(to, card, "States", state_of);
     for (size_t i = 0, first = to->n; i < card->n + first; i++) {
         const nc_item it = i < card->n ? card->v[i] : to->v[i - card->n];
         if ((name = in(it.dst, "Saves/Mupen64Plus-Next")) && ends(name, ".srm")) also(to, card, &it, "Saves/arqN64", name);
-        if ((name = in(it.dst, "Saves/Flycast")) && strlen(name) == 15 && strncasecmp(name, "vmu_save_", 9) == 0 && ends(name, ".bin"))
-            also(to, card, &it, "BIOS/dc/flycastrophe", name);
     }
-    saturn(to, card, state);
+    vmus(to, card);
+    saturn(to, card, file);
 }
 
 /* DraStic's. DSperate finds them by itself on a card that stays in use */
@@ -273,11 +320,13 @@ void nc_list_drastic(nc_list *to, const nc_list *card, const char *root) {
     }
 }
 
-/* What Leaf 1.0 looks for on the card it starts from, wherever the games are */
-void nc_list_own(nc_list *to, const char *root) {
+/* What Leaf 1.0 looks for on the card it starts from, wherever the games are.
+ * With Copy, PICO-8's program is among the folders already */
+void nc_list_own(nc_list *to, const char *root, bool keep) {
     nc_list_tree(to, root, ".userdata/mlp1/ppsspp/config/ppsspp/PSP/SAVEDATA");
     nc_list_tree(to, root, ".userdata/mlp1/ppsspp/config/ppsspp/PSP/PPSSPP_STATE");
     nc_list_tree(to, root, ".userdata/mlp1/pico8"); /* less config.txt: copy.c */
+    if (keep) nc_list_tree(to, root, "BIOS/PICO8");
 }
 
 void nc_list_join(nc_list *to, const nc_list *more) {
@@ -299,10 +348,10 @@ void nc_list_join(nc_list *to, const nc_list *more) {
 int nc_lost_states(const nc_list *card, const char *root) {
     nc_list ds = {0};
     nc_list_tree(&ds, root, ".umrk/mlp1/drastic/savestates");
-    nc_list_tree(&ds, root, ".userdata/mlp1/fun-drastic/savestates");
     int lost = ds.n > 0;
     for (size_t i = 0; i < card->n; i++) {
         const char *dst = card->v[i].dst, *name;
+        if (in(dst, "Saves/NDS/states")) lost |= 1; /* Fun DraStic's */
         if (((name = in(dst, "States/Flycast")) || (name = in(dst, "States/FlyCast Fast UMRK")) || (name = in(dst, "States/Flycast Xtreme"))) &&
             state_of(name)) lost |= 2;
         if ((name = in(dst, "States/YabaSanshiro")) && (state_of(name) || ends(name, ".yss"))) lost |= 4;
@@ -323,7 +372,8 @@ static bool put(const char *src, const char *to, long long mtime) {
     int from = open(src, O_RDONLY | O_CLOEXEC), fd = from < 0 ? -1 : open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     ssize_t n = -1;
     bool fine = fd >= 0;
-    while (fine && (n = read(from, buf, sizeof buf)) > 0) fine = write(fd, buf, (size_t)n) == n;
+    while (fine && (n = read(from, buf, sizeof buf)) > 0)
+        for (ssize_t done = 0, m; fine && done < n; done += m) fine = (m = write(fd, buf + done, (size_t)(n - done))) > 0;
     struct timespec when[2] = {{.tv_sec = mtime}, {.tv_sec = mtime}};
     fine = fine && n == 0 && futimens(fd, when) == 0 && fsync(fd) == 0;
     int e = errno;

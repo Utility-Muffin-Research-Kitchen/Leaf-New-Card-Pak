@@ -3,7 +3,7 @@
 Loop devices stand in for the two cards and a made-up /sys says which is which.
 Two threads play stock: one is Leaf's daemon, the other mounts any partition the
 kernel shows on the new card, lock or no lock, as jawakad does."""
-import hashlib, json, os, pathlib, re, shutil, signal, socket, struct, subprocess, sys, threading, time
+import ctypes, hashlib, json, os, pathlib, re, shutil, signal, socket, struct, subprocess, sys, threading, time
 
 W = pathlib.Path("/w")
 ENGINE = W / "build/newcard-engine-test"
@@ -49,7 +49,7 @@ class Bench:
         shutil.rmtree(T, ignore_errors=True)
         T.mkdir()
         self.asked, self.stop = [], False
-        self.sectors = sectors
+        self.sectors, self.old_fs = sectors, old_fs
         self.old_img, self.new_img = T / "old.img", T / "new.img"
         for f, n in ((self.old_img, 6 << 30), (self.new_img, sectors * 512)):
             f.touch()
@@ -380,7 +380,7 @@ class Saturn:
         out = {}
         for b in self.starts():
             date, size = (int.from_bytes(self.m[b * 64 + i:b * 64 + i + 4], "big") for i in (26, 30))
-            name = bytes(self.m[b * 64 + 4:b * 64 + 15]).rstrip(b"\0").decode()
+            name = bytes(self.m[b * 64 + 4:b * 64 + 15]).split(b"\0")[0].decode()
             out.setdefault(name, []).append((date, bytes(self.blocks(b)[1][:size])))
         return out
 
@@ -389,13 +389,14 @@ class Saturn:
         assert len(all_) == len(set(all_)), "a block of two saves"
         return set(all_)
 
-    def add(self, name, data, date=0):
+    def add(self, name, data, date=0, junk=b""):
+        """junk: what a game leaves behind the 0 that ends a name"""
         used = self.used()
         free = [b for b in range(2, 65536) if b not in used][:-(-(len(data) + 29) // 58)]
         b = free[0] * 64
         self.m[b:b + 64] = bytes(64)
         self.m[b] = 0x80
-        self.m[b + 4:b + 15] = name.encode().ljust(11, b"\0")
+        self.m[b + 4:b + 15] = (name.encode() + b"\0" + junk).ljust(11, b"\0")[:11]
         self.m[b + 26:b + 34] = date.to_bytes(4, "big") + len(data).to_bytes(4, "big")
         stream = b"".join(n.to_bytes(2, "big") for n in free[1:]) + b"\0\0" + data
         self.m[b + 34:b + 64] = stream[:30].ljust(30, b"\0")
@@ -409,10 +410,22 @@ class Saturn:
                 self.m[b * 64] = 0
         return self
 
-    def file(self):
-        out = bytearray(b"\xff" * (8 << 20))
+    def file(self, between=b"\xff"):
+        out = bytearray(between * (8 << 20))
         out[1::2] = self.m
         return bytes(out)
+
+
+def vmu(*files):
+    """A Dreamcast's memory card, with files of these kinds"""
+    m = bytearray(256 * 512)
+    m[255 * 512:255 * 512 + 16] = b"\x55" * 16
+    for at, n in ((0x46, 254), (0x48, 1), (0x4a, 253), (0x4c, 13)):
+        m[255 * 512 + at:255 * 512 + at + 2] = n.to_bytes(2, "little")
+    for i, kind in enumerate(files):  # the second block, with room before it
+        m[252 * 512 + i * 32] = kind
+    m[:8] = os.urandom(8)
+    return bytes(m)
 
 
 PSP = ".userdata/mlp1/ppsspp/config/ppsspp/PSP/"
@@ -426,7 +439,19 @@ MOVED = {"Saves/mGBA/Loose Game.srm": "Saves/Loose Game.srm", "Saves/mGBA/Loose 
          "Saves/Snes9x/Deep.v1.srm": "Saves/Deep.v1.srm",
          "Saves/Mupen64Plus-Next/Loose 64.srm": "Saves/Loose 64.srm", "Saves/arqN64/Loose 64.srm": "Saves/Loose 64.srm",
          "Saves/arqN64/Zelda.srm": "Saves/Mupen64Plus-Next/Zelda.srm",
-         "BIOS/dc/flycastrophe/vmu_save_A1.bin": "Saves/Flycast/vmu_save_A1.bin", MINE: CORE}
+         "BIOS/dc/flycastrophe/vmu_save_A1.bin": "Saves/Flycast/vmu_save_A1.bin",
+         "BIOS/dc/flycastrophe/vmu_save_A2.bin": "Saves/Flycast/vmu_save_A2.bin",
+         "BIOS/dc/flycastrophe/vmu_save_B1.bin": "BIOS/dc/vmu_save_B1.bin",
+         "BIOS/dc/flycastrophe/vmu_save_C1.bin": "BIOS/dc/vmu_save_C1.bin",
+         "BIOS/dc/flycastrophe/vmu_save_D2.bin": "Saves/Flycast/vmu_save_D2.bin", MINE: CORE}
+# The one that goes on: the only one, the one with saves though it's older, the newest with saves, the newest of two empty ones
+VMUS = {"Saves/Flycast/vmu_save_A1.bin": (vmu(), 5), "Saves/Flycast/vmu_save_A2.bin": (vmu(0x33), 5), "BIOS/dc/vmu_save_A2.bin": (vmu(), 9),
+        "BIOS/dc/vmu_save_B1.bin": (vmu(0, 0xcc), 9), "Saves/Flycast/vmu_save_B1.bin": (vmu(0x33, 0x33), 5),
+        "BIOS/dc/vmu_save_C1.bin": (vmu(0x33), 5), "Saves/Flycast/vmu_save_C1.bin": (vmu(), 9),
+        "Saves/Flycast/vmu_save_D2.bin": (vmu(), 9), "BIOS/dc/vmu_save_D2.bin": (vmu(), 5),
+        "Saves/Flycast/vmu_save_D1.bin": (vmu(0x33), 9), "BIOS/dc/flycastrophe/vmu_save_D1.bin": (vmu(), 5)}
+# On the new card with Keep too: Leaf 1.0 starts PICO-8 from there
+KEPT = (*OWN, "BIOS/PICO8/pico8_64", "BIOS/PICO8/pico8.dat")
 DRASTIC = {"Saves/NDS/Mario (Europe).dsv": ".umrk/mlp1/drastic/backup/Mario (Europe).dsv"}
 # What stays only where it is
 STAYS = ("Saves/Two Owners.srm", "Saves/No Game.srm", "Saves/No Core.srm", "Saves/readme.txt", "Saves/Taken.srm", "Saves/mGBA/Taken.srm",
@@ -439,12 +464,17 @@ NEVER = (PSP + "SYSTEM/ppsspp.ini", ".userdata/mlp1/pico8/config.txt", ".umrk/ml
 
 
 def old_saves(b):
-    names = [*OWN, *MOVED.values(), *DRASTIC.values(), *STAYS, *("Roms/" + r for r in ROMS), *NEVER]
+    names = [*KEPT, *MOVED.values(), *DRASTIC.values(), *STAYS, *("Roms/" + r for r in ROMS), *NEVER]
     for i, path in enumerate(names):
         p = b.card / path
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(os.urandom(900 + i) if path != CORE else Saturn().add("NIGHTS__01", b"n" * 500).file())
         os.utime(p, (1700000000 + 2 * i,) * 2)
+    for path, (data, when) in VMUS.items():
+        p = b.card / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        os.utime(p, (1700000000 + 100 * when,) * 2)
     subprocess.run(["sync"])
 
 
@@ -478,35 +508,53 @@ def case_moved_keep():
         ok(f"cut at {where}: was cut, and doesn't boot", b.last.returncode == -9 and not b.boots(), b.last.returncode)
         now = b.old_tree()
         ok(f"cut at {where}: the old card has all it had", {k: now.get(k) for k in before} == before)
+        ok(f"cut at {where}: the card remembers it was for Keep", b.find()[4:] == ["unfinished", "0", "1", "1"], b.find())
     lines = b.make(copy=False)
-    ok("the card gets made", lines[-1] == ["done", str(len(OWN)), "0"], lines[-3:])
+    ok("the card gets made", lines[-1] == ["done", str(len(KEPT)), "0"], lines[-3:])
     now = b.old_tree()
     ok("the old card has the copies, and nothing else is new or different",
        now == before | {to: before[of] for to, of in MOVED.items()}, sorted(set(now) ^ set(before)))
-    b.finished({p: before[p] for p in OWN})
+    b.finished({p: before[p] for p in KEPT})
     ok("then there's nothing to add", size_line(b)[9:] == ["0", "0"], size_line(b))
     b.let_go()
     b.close()
 
 
-def case_old_full():
+class Full:
+    """Takes all but this much of the old card, until it's closed"""
+    def __init__(self, b, leave):
+        (b.card / "Room.bin").write_bytes(bytes(leave))
+        subprocess.run(["sync"])
+        libc = ctypes.CDLL(None)
+        # They stay open: FAT gives back what is past a file's end. And it has no files over 4 GiB
+        self.files = [open(b.card / f"Other{i}.bin", "wb") for i in range(3)]
+        for f in self.files:
+            at = 0
+            for step in (64 * MIB, MIB, 32768):
+                while at + step < 3 << 30 and libc.fallocate(f.fileno(), 1, ctypes.c_long(at), ctypes.c_long(step)) == 0:  # 1: keep the size
+                    at += step
+        (b.card / "Room.bin").unlink()
+        room = os.statvfs(b.card)
+        room = room.f_bfree * room.f_frsize - (16 * MIB if b.old_fs == "ext4" else 0)  # which it gives to nobody
+        ok(f"the old card has {room >> 10} KiB left", leave / 2 < room < 6 * MIB, room)
+
+    def close(self):
+        for f in self.files:
+            f.close()
+            os.unlink(f.name)
+
+
+def case_old_full(fs):
     """Keep, with no room on the old card: the new card gets made, and nothing half is left"""
-    b = Bench(old_fs="ext4", games=False)
+    b = Bench(old_fs=fs, games=False)
     old_saves(b)
     before = b.old_tree()
-    (b.card / "Room.bin").write_bytes(bytes(4 * MIB))
-    with open(b.card / "Other.bin", "wb") as f:
-        for step in (64 * MIB, MIB, 65536):
-            try:
-                while True:
-                    os.posix_fallocate(f.fileno(), os.fstat(f.fileno()).st_size, step)
-            except OSError:
-                pass
-    (b.card / "Room.bin").unlink()
+    full = Full(b, 4 * MIB)
     lines = b.make(copy=False)
-    skipped = [l[1] for l in lines if l[0] == "skip"]
-    ok("the card gets made, and says what is missing", lines[-1] == ["done", str(len(OWN)), "1"] and skipped == [MINE], lines[-3:])
-    (b.card / "Other.bin").unlink()
+    skipped = [l[1:] for l in lines if l[0] == "skip"]
+    ok(f"{fs}: the card gets made, and says what is missing, and why",
+       lines[-1] == ["done", str(len(KEPT)), "1"] and skipped == [[MINE, "No space left on device"]], (lines[-1], skipped))
+    full.close()
     ok("the old card has the rest", b.old_tree() == before | {to: before[of] for to, of in MOVED.items() if to != MINE})
     b.let_go()
     b.close()
@@ -518,9 +566,12 @@ def case_saturn():
     long = os.urandom(9000)  # a table of several blocks
     mine = Saturn().add("ONLY_MINE", b"m" * 336).add("GONE", b"g" * 2000).add("BOTH", b"mine" * 100).add("DATED", b"new" * 90, 900)
     mine.drop("GONE")
-    core = Saturn().add("LONG", long).add("BOTH", b"core" * 100).add("DATED", b"old" * 70, 800).add("EDGE", b"e" * 86).add("SMALL", b"s")
-    want = {"ONLY_MINE": [(0, b"m" * 336)], "LONG": [(0, long)], "DATED": [(900, b"new" * 90)], "EDGE": [(0, b"e" * 86)], "SMALL": [(0, b"s")]}
-    ok("the test reads what it writes", core.saves()["LONG"] == [(0, long)] and len(core.saves()) == 5, list(core.saves()))
+    mine.add("TWICE", b"a" * 50, 100).add("TWICE", b"b" * 60, 200, b"zz")
+    core = Saturn().add("LONG", long).add("BOTH", b"core" * 100, 0, b"\x5a\xa5").add("DATED", b"old" * 70, 800, b"old").add("EDGE", b"e" * 86).add("SMALL", b"s")
+    core.add("TWICE", b"c" * 70, 300)
+    want = {"ONLY_MINE": [(0, b"m" * 336)], "LONG": [(0, long)], "DATED": [(900, b"new" * 90)], "EDGE": [(0, b"e" * 86)], "SMALL": [(0, b"s")],
+            "TWICE": [(300, b"c" * 70)]}
+    ok("the test reads what it writes", core.saves()["LONG"] == [(0, long)] and len(core.saves()) == 6, list(core.saves()))
 
     def put(mine_time, core_time, a=mine.file(), c=core.file()):
         for path, data, when in ((MINE, a, mine_time), (CORE, c, core_time)):
@@ -539,6 +590,9 @@ def case_saturn():
         sh("losetup", "-d", loop)
         return data
 
+    def left():
+        return [str(p) for d in (pathlib.Path("/tmp"), b.state) for p in d.glob("*") if "saturn" in p.name or "table" in p.name]
+
     for who, times, last in (("the standalone's", (1700000100, 1700000000), b"mine"), ("the core's", (1700000000, 1700000100), b"core")):
         put(*times)
         before = b.old_tree()
@@ -552,9 +606,16 @@ def case_saturn():
         ok(f"{who} was last: no block has two owners, and the spaces between stay", len(got.used()) and set(a[::2]) == {255})
         ok(f"{who} was last: the other file is as it was", c == core.file())
         ok(f"{who} was last: the old card is unchanged", b.old_tree() == before)
+        ok(f"{who} was last: nothing stays in /tmp, or beside the log", left() == [], left())
+    b.make(on=lambda l, p: l == ["step", "check"] and p.send_signal(signal.SIGTERM))
+    ok("stopped: nothing stays in /tmp, or beside the log", b.last.returncode == 1 and left() == [], left())
+    full = Full(b, 2 * MIB)
+    lines = b.make(cut="prepared")
+    ok("Copy doesn't need room for it on the old card", b.last.returncode == -9, lines[-1])
+    full.close()
     stray = Saturn(core.file())
     stray.m[stray.blocks(stray.starts()[0])[0][3] * 64] = 0x80
-    put(1700000100, 1700000000, c=stray.file())
+    put(1700000100, 1700000000, c=stray.file(b"\0"))  # and with other bytes in between
     b.make()
     b.let_go()
     ok("a start mark inside a save doesn't come along", Saturn(on_new()[0]).saves() == want | {"BOTH": [(0, b"mine" * 100)]})
@@ -594,11 +655,36 @@ def case_states():
         ok(f"{path}: {seen}", size_line(b)[10] == str(seen), size_line(b))
     for path, bit in ((".umrk/mlp1/drastic/savestates/Mario_0.dss", 1), ("States/FlyCast Fast UMRK/Crazy.state99", 2)):
         (b.card / path).unlink()
-    for path, want in ((".userdata/mlp1/fun-drastic/savestates/a.dss", 5), ("States/Flycast/Crazy.state.auto", 7)):
+    for path, want in (("Saves/NDS/Mario (Europe).sram", 4), ("Saves/NDS/states/Mario (Europe).st0", 5), ("States/Flycast/Crazy.state.auto", 7)):
         p = b.card / path
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"x")
         ok(f"{path}: {want}", size_line(b)[10] == str(want), size_line(b))
+    b.close()
+
+
+def case_twins():
+    """Names that are one on the new card, and a run that goes on with another choice"""
+    b = Bench(old_fs="ext4", games=False)
+    for path in ("Images/GBA/Mario.png", "Images/GBA/mario.png", "Images/GBA/marin.png", "BIOS/DC/dc_boot.bin", "Saves/Flycast/vmu_save_A1.bin",
+                 PSP + "SAVEDATA/ULUS10041/DATA.BIN"):
+        p = b.card / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(os.urandom(70000))
+    want = b.want()
+    want[PSP + "SAVEDATA/ULUS10041/DATA.BIN"] = tree(b.card)[PSP + "SAVEDATA/ULUS10041/DATA.BIN"]
+    del want["Images/GBA/mario.png"]
+    want["BIOS/DC/flycastrophe/vmu_save_A1.bin"] = want["Saves/Flycast/vmu_save_A1.bin"]
+    for copy, keeps in ((False, "1"), (True, "0")):
+        b.make(copy=copy, cut="copied")
+        ok(f"cut with {'Copy' if copy else 'Keep'}: remembered", b.last.returncode == -9 and b.find()[4:] == ["unfinished", "0", "1", keeps], b.find())
+    lines = b.make()
+    skipped = [l[1] for l in lines if l[0] == "skip"]
+    ok("made, without the second of the two", lines[-1] == ["done", str(len(want)), "1"] and skipped == ["Images/GBA/mario.png"], (lines[-1], skipped))
+    kept = re.findall(r"(\d+) files are there from an earlier run", b.log())
+    ok("nothing had to go over again", len(kept) == 2 and int(kept[-1]) > len(want), (kept, len(want)))  # and Leaf's zip
+    b.finished(want)
+    b.let_go()
     b.close()
 
 
@@ -689,6 +775,26 @@ def case_stop():
         ok(f"stop at {step}: doesn't boot", not b.boots())
         ok(f"stop at {step}: no mounts or loop devices left", not b.left_behind(), b.left_behind())
         ok(f"stop at {step}: Leaf may sleep again", b.asked[-1] == "suspend-inhibit-release", b.asked)
+    power = T / "sys/class/power_supply"
+
+    def low(line, p, then):
+        if line == ["step", "image"]:
+            (power / "battery/capacity").write_text("10\n")
+            (power / "ac/online").write_text("0\n")
+        elif line[0] == "pause":
+            then(p)
+
+    (b.state / "job").unlink()  # or every file is there already
+    lines = b.make(on=lambda l, p: low(l, p, lambda p: p.send_signal(signal.SIGTERM)))
+    ok("stop while the battery is low: says so", ["pause", "battery"] in lines and lines[-1][:2] == ["error", "stopped"], lines[-3:])
+    ok("stop while the battery is low: nothing left", not b.boots() and not b.left_behind(), b.left_behind())
+    (power / "ac/online").write_text("1\n")
+    (b.state / "job").unlink()
+    want = b.want()
+    lines = b.make(on=lambda l, p: low(l, p, lambda p: (power / "ac/online").write_text("1\n")))
+    ok("the charger comes back: it goes on by itself", ["pause", "battery"] in lines and ["resume"] in lines
+       and lines[-1] == ["done", str(len(want)), "0"], lines[-3:])
+    b.let_go()
     ok("the old card is unchanged", b.old_tree() == before)
     b.close()
 
@@ -806,6 +912,15 @@ def case_files():
     size = sh(ENGINE, "size", "--leaf", b.card, "--pair", T / "pair", "--state", b.state, env=b.env()).split("\t")
     ok("the size is known beforehand", size[1] == "1" and int(size[3]) > SECTORS * 512 > int(size[4]) and size[7:9] == ["1", "1"], size)
     refused("more than the card holds", "small")
+    low, high = 10**9 // 32768, 15 * 10**9 // 32768
+    while high - low > 1:  # the most that the size says fits
+        os.truncate(big, (low + high) // 2 * 32768)
+        low, high = ((low + high) // 2, high) if int(size_line(b)[3]) <= SECTORS * 512 else (low, (low + high) // 2)
+    os.truncate(big, low * 32768)
+    b.make(cut="prepared")
+    ok(f"what fits by the size does fit: {low * 32768} bytes", b.last.returncode == -9 and b.bytes(0, 16 * MIB) == start, b.last.returncode)
+    os.truncate(big, low * 32768 + 8 * MIB)
+    refused("8 MiB more doesn't", "small")
     big.unlink()
     b.sock.unlink()
     refused("Leaf doesn't answer", "leaf")
