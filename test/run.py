@@ -549,7 +549,7 @@ def case_old_full(fs):
     b = Bench(old_fs=fs, games=False)
     old_saves(b)
     before = b.old_tree()
-    full = Full(b, 4 * MIB)
+    full = Full(b, 4 * MIB + 32768)  # so that FAT's last cluster is half of what gets written at once
     lines = b.make(copy=False)
     skipped = [l[1:] for l in lines if l[0] == "skip"]
     ok(f"{fs}: the card gets made, and says what is missing, and why",
@@ -593,6 +593,14 @@ def case_saturn():
     def left():
         return [str(p) for d in (pathlib.Path("/tmp"), b.state) for p in d.glob("*") if "saturn" in p.name or "table" in p.name]
 
+    put(1700000100, 1700000000)
+    full = Full(b, 2 * MIB)
+    lines = b.make(cut="prepared")
+    ok("Copy doesn't need room for it on the old card", b.last.returncode == -9, lines[-1])
+    full.close()
+    for f in left():  # killed, so nobody took it away
+        os.unlink(f)
+
     for who, times, last in (("the standalone's", (1700000100, 1700000000), b"mine"), ("the core's", (1700000000, 1700000100), b"core")):
         put(*times)
         before = b.old_tree()
@@ -609,10 +617,6 @@ def case_saturn():
         ok(f"{who} was last: nothing stays in /tmp, or beside the log", left() == [], left())
     b.make(on=lambda l, p: l == ["step", "check"] and p.send_signal(signal.SIGTERM))
     ok("stopped: nothing stays in /tmp, or beside the log", b.last.returncode == 1 and left() == [], left())
-    full = Full(b, 2 * MIB)
-    lines = b.make(cut="prepared")
-    ok("Copy doesn't need room for it on the old card", b.last.returncode == -9, lines[-1])
-    full.close()
     stray = Saturn(core.file())
     stray.m[stray.blocks(stray.starts()[0])[0][3] * 64] = 0x80
     put(1700000100, 1700000000, c=stray.file(b"\0"))  # and with other bytes in between
