@@ -746,6 +746,25 @@ def case_cuts(where):
     b.close()
 
 
+def cut_off(p):
+    """Kill the engine and the tool it runs, as a power cut would. A mount that lived on took the
+    loop device of another group of tests: they all share the kernel's"""
+    def stat(pid):
+        try:
+            return pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()  # state, parent, ...
+        except OSError:
+            return ["X", ""]
+    p.send_signal(signal.SIGSTOP)  # so it starts no other
+    while stat(p.pid)[0] not in "TZX":
+        time.sleep(0.001)
+    tools = [int(d.name) for d in pathlib.Path("/proc").iterdir() if d.name.isdigit() and stat(d.name)[1] == str(p.pid)]
+    p.kill()
+    p.wait()
+    for tool in tools:
+        os.kill(tool, signal.SIGKILL)
+        os.waitpid(tool, 0)  # ours now: this is the container's first process
+
+
 def case_random(seed):
     """Killed at any moment, again and again, then once to the end"""
     import random
@@ -774,8 +793,7 @@ def case_random(seed):
         reader.start()
         there.wait()
         time.sleep(wait)
-        p.send_signal(signal.SIGKILL)
-        p.wait()
+        cut_off(p)
         reader.join()
         steps.append(last[-1].replace("step\t", "").split("\t")[0])
         # What makes it boot is written last, so in "finish" one that boots is whole, said or not.
