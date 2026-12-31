@@ -163,12 +163,23 @@ class Bench:
 
     def automount(self):
         real = pathlib.Path(f"/sys/block/{self.n}")
+
+        def number(p):
+            try:
+                return (p / "dev").read_text().strip()
+            except OSError:
+                return None
         while not self.stop:
-            there = {p.name.replace(self.n, "mmcblk3") for p in real.glob(self.n + "p*")}
+            # With its number: udev has the table read again after a write, and when another
+            # group took the number meanwhile, the partition comes back with a new one
+            there = {p.name.replace(self.n, "mmcblk3"): number(p) for p in real.glob(self.n + "p*")}
             shown = {p.name for p in self.newsys.glob("mmcblk3p*")}
-            for p in there - shown:
+            for p in [p for p in shown if there.get(p, "") != number(self.newsys / p)]:
+                shutil.rmtree(self.newsys / p, ignore_errors=True)
+                shown.discard(p)
+            for p in there.keys() - shown:
                 part = real / p.replace("mmcblk3", self.n)
-                (self.newsys / p).mkdir()
+                (self.newsys / p).mkdir(exist_ok=True)
                 try:
                     (self.newsys / p / "partition").write_text((part / "partition").read_text())
                     (self.newsys / p / "uevent").write_text((part / "uevent").read_text())
@@ -181,8 +192,6 @@ class Bench:
                     os.path.exists(f"/dev/{part.name}") or os.mknod(f"/dev/{part.name}", 0o060600, os.makedev(*map(int, n.split(":"))))
                 except OSError:
                     pass
-            for p in shown - there:
-                shutil.rmtree(self.newsys / p, ignore_errors=True)
             if there and not os.path.ismount(T / "media") and not getattr(self, "hold_off", False):
                 self.mk("media")
                 for kind in ("exfat", "vfat"):
