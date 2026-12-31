@@ -254,9 +254,14 @@ class Bench:
         return (self.bytes(512, 8) == b"EFI PART" and self.bytes(8 * MIB, 4) == b"\xd0\x0d\xfe\xed" and any(self.bytes(32768, 512)))
 
     def left_behind(self):
-        mounts = [l for l in open("/proc/self/mountinfo") if "newcard-leaf" in l]
-        loops = [l for l in sh("losetup", "-n", "-O", "NAME,BACK-FILE", "-a").splitlines() if f"{T}/dev" in l]
-        return mounts + loops
+        """A closed loop device goes once udev has let go of it too, so give it a moment"""
+        for _ in range(50):
+            left = [l for l in open("/proc/self/mountinfo") if "newcard-leaf" in l]
+            left += [l for l in sh("losetup", "-n", "-O", "NAME,BACK-FILE", "-a").splitlines() if f"{T}/dev" in l]
+            if not left:
+                break
+            time.sleep(0.1)
+        return left
 
     def finished(self, want, what="the finished card"):
         """The whole card, as xylem will see it"""
@@ -773,9 +778,11 @@ def case_random(seed):
         p.wait()
         reader.join()
         steps.append(last[-1].replace("step\t", "").split("\t")[0])
+        # What makes it boot is written last, so in "finish" one that boots is whole, said or not.
         # A card an earlier run finished stays one until this run takes it
-        whole = last[-1].startswith("done") or (whole and last[-1] in ("-", "step\tprepare"))
-        if b.boots() and not whole and last[-1] != "step\tfinish":
+        boots = b.boots()
+        whole = last[-1].startswith("done") or (boots and last[-1] == "step\tfinish") or (whole and last[-1] in ("-", "step\tprepare"))
+        if boots and not whole:
             wrong.append(last[-1])
     ok(f"seed {seed}: nine kills ({', '.join(steps)}): never boots half done", not wrong, wrong)
     ok(f"seed {seed}: the old card is unchanged", b.old_tree() == before)
