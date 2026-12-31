@@ -11,7 +11,7 @@ shutil.copytree(root / "pak", package, ignore=ignore)
 if not (package / "res/pair").is_file():
     sys.exit("no pak/res/pair: scripts/make-pair.py makes it")
 (package / "bin").mkdir()
-for program in ("newcard", "newcard-engine", "tools/bin/sfdisk", "tools/bin/mkfs.exfat", "tools/bin/fsck.exfat"):
+for program in ("newcard", "newcard-engine", "newcard-get", "tools/bin/sfdisk", "tools/bin/mkfs.exfat", "tools/bin/fsck.exfat"):
     shutil.copy2(root / "build" / program, package / "bin")
 shutil.copy2(root / "LICENSE", package / "licenses/New-Card.txt")
 for text in (root / "build/tools").glob("*-COPYING.txt"):

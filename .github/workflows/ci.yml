@@ -24,8 +24,8 @@ jobs:
           repository: Utility-Muffin-Research-Kitchen/Catastrophe
           ref: ${{ steps.lock.outputs.catastrophe }}
           path: Catastrophe
-      # The engine's tests mount made-up exFAT cards
+      # The engine's tests mount made-up exFAT cards. The driver comes with the runner's kernel
       - if: matrix.run == 'test'
-        run: sudo apt-get update -qq && sudo apt-get install -qqy "linux-modules-extra-$(uname -r)" && sudo modprobe -a exfat loop
+        run: sudo modprobe -a exfat loop
       - working-directory: Leaf-New-Card-Pak
         run: make ${{ matrix.run }}

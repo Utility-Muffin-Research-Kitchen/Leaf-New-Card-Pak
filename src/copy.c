@@ -37,13 +37,18 @@ void nc_list_add(nc_list *l, const char *src, const char *dst, long long size, l
 /* What moves as it is. The app's docs page names the same folders. */
 static const char *const FOLDERS[] = {"Roms",  "Images", "BIOS",        "Saves",     "States", "Cheats",
                                       "Themes", "Music", "Videos", "Screenshots", "Recordings"};
-/* Port scripts carry blocks that only work on stock */
-static const char *const LEFT_BEHIND[] = {"Roms/PORTS"};
+/* Port scripts carry blocks that only work on stock, and PICO-8's settings
+ * hold stock's paths */
+static const char *const LEFT_BEHIND[] = {"Roms/PORTS", ".userdata/mlp1/pico8/config.txt"};
 
-static void walk(nc_list *l, const char *root, const char *rel) {
-    char path[PATH_MAX], sub[PATH_MAX];
+static bool left_behind(const char *rel) {
     for (size_t i = 0; i < sizeof LEFT_BEHIND / sizeof *LEFT_BEHIND; i++)
-        if (strcasecmp(rel, LEFT_BEHIND[i]) == 0) return;
+        if (strcasecmp(rel, LEFT_BEHIND[i]) == 0) return true;
+    return false;
+}
+
+void nc_list_tree(nc_list *l, const char *root, const char *rel) {
+    char path[PATH_MAX], sub[PATH_MAX];
     DIR *d = opendir(nc_path(path, sizeof path, "%s/%s", root, rel));
     if (!d) {
         if (errno != ENOENT) nc_say("skip\t%s\t%s", rel, strerror(errno));
@@ -55,9 +60,9 @@ static void walk(nc_list *l, const char *root, const char *rel) {
         struct stat st;
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0 || strncmp(e->d_name, "._", 2) == 0 ||
             strcmp(e->d_name, ".DS_Store") == 0) continue;
-        if (snprintf(sub, sizeof sub, "%s/%s", rel, e->d_name) >= (int)sizeof sub) continue;
+        if (snprintf(sub, sizeof sub, "%s/%s", rel, e->d_name) >= (int)sizeof sub || left_behind(sub)) continue;
         if (fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW)) nc_say("skip\t%s\t%s", sub, strerror(errno));
-        else if (S_ISDIR(st.st_mode)) walk(l, root, sub);
+        else if (S_ISDIR(st.st_mode)) nc_list_tree(l, root, sub);
         else if (S_ISREG(st.st_mode)) nc_list_add(l, nc_path(path, sizeof path, "%s/%s", root, sub), sub, st.st_size, st.st_mtime);
         nc_check_stop();
     }
@@ -69,7 +74,7 @@ static void walk(nc_list *l, const char *root, const char *rel) {
 }
 
 void nc_list_folders(nc_list *l, const char *root) {
-    for (size_t i = 0; i < sizeof FOLDERS / sizeof *FOLDERS; i++) walk(l, root, FOLDERS[i]);
+    for (size_t i = 0; i < sizeof FOLDERS / sizeof *FOLDERS; i++) nc_list_tree(l, root, FOLDERS[i]);
 }
 
 /* Lines of "source<TAB>destination", for what a plain copy doesn't cover */
@@ -91,14 +96,36 @@ void nc_list_read(nc_list *l, const char *file) {
     fclose(f);
 }
 
-static int by_dst(const void *a, const void *b) { return strcmp((*(nc_item *const *)a)->dst, (*(nc_item *const *)b)->dst); }
+/* exFAT keeps the case of a name, but doesn't tell names apart by it */
+static int by_dst(const void *a, const void *b) { return strcasecmp((*(nc_item *const *)a)->dst, (*(nc_item *const *)b)->dst); }
 
-static nc_item **sorted(const nc_list *l) {
+static int by_dst_and_case(const void *a, const void *b) {
+    int c = by_dst(a, b);
+    return c ? c : strcmp((*(nc_item *const *)a)->dst, (*(nc_item *const *)b)->dst);
+}
+
+/* What goes over, for find() */
+static nc_item **sorted(const nc_list *l, size_t *n) {
     nc_item **s = malloc((l->n + 1) * sizeof *s);
     if (!s) nc_fail("internal", "out of memory");
-    for (size_t i = 0; i < l->n; i++) s[i] = &l->v[i];
-    qsort(s, l->n, sizeof *s, by_dst);
+    *n = 0;
+    for (size_t i = 0; i < l->n; i++)
+        if (!l->v[i].skipped) s[(*n)++] = &l->v[i];
+    qsort(s, *n, sizeof *s, by_dst_and_case);
     return s;
+}
+
+void nc_list_twins(nc_list *l) {
+    size_t n;
+    nc_item **s = sorted(l, &n);
+    for (size_t i = 1, kept = 0; i < n; i++) {
+        if (by_dst(&s[kept], &s[i]) != 0) kept = i;
+        else {
+            s[i]->skipped = true;
+            nc_say("skip\t%s\tits name differs from %s only in upper and lower case", s[i]->dst, s[kept]->dst);
+        }
+    }
+    free(s);
 }
 
 static nc_item *find(nc_item **s, size_t n, const char *dst) {
@@ -110,7 +137,8 @@ static nc_item *find(nc_item **s, size_t n, const char *dst) {
 static void read_journal(nc_list *l, const char *journal, const char *to) {
     FILE *f = fopen(journal, "r");
     if (!f) return;
-    nc_item **s = sorted(l);
+    size_t items;
+    nc_item **s = sorted(l, &items);
     char *line = NULL, path[PATH_MAX], sha[65];
     size_t cap = 0, kept = 0;
     ssize_t n;
@@ -120,7 +148,7 @@ static void read_journal(nc_list *l, const char *journal, const char *to) {
         if (line[n - 1] != '\n') break; /* cut off while writing */
         line[n - 1] = '\0';
         if (sscanf(line, "%64[0-9a-f] %lld %lld %n", sha, &size, &mtime, &at) != 3 || !at) continue;
-        nc_item *it = find(s, l->n, line + at);
+        nc_item *it = find(s, items, line + at);
         struct stat st;
         if (!it || it->have || it->size != size || it->mtime != mtime) continue;
         if (stat(nc_path(path, sizeof path, "%s/%s", to, it->dst), &st) || st.st_size != size) continue;
@@ -154,8 +182,9 @@ static void prune(nc_item **s, size_t n, const char *to, const char *rel) {
 }
 
 void nc_prune(const nc_list *l, const char *to) {
-    nc_item **s = sorted(l);
-    prune(s, l->n, to, "");
+    size_t n;
+    nc_item **s = sorted(l, &n);
+    prune(s, n, to, "");
     free(s);
 }
 
