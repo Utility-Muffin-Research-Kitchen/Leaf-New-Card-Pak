@@ -152,17 +152,18 @@ typedef struct {
     bool ok, have_image, have_leaf;
     unsigned long long files, bytes, need_copy, need_keep;
     int base_seconds, copy_seconds, to_old, lost_states;
+    unsigned long long get, got; /* bytes of the files that aren't there, and how many of those are. get 0: no address */
 } plan;
 
 static int read_plan(void *into) {
     plan *p = into;
-    char line[512], *f[11];
+    char line[512], *f[13];
     const char *argv[] = {engine, "size", "--leaf", leaf_root, "--pair", pair, "--state", state, NULL};
-    if (!ask(argv, "size", NULL, line, sizeof line, f, 11)) return 1;
+    if (!ask(argv, "size", NULL, line, sizeof line, f, 13)) return 1;
     *p = (plan){.ok = true, .files = strtoull(f[1], NULL, 10), .bytes = strtoull(f[2], NULL, 10),
                 .need_copy = strtoull(f[3], NULL, 10), .need_keep = strtoull(f[4], NULL, 10), .base_seconds = atoi(f[5]),
                 .copy_seconds = atoi(f[6]), .have_image = atoi(f[7]), .have_leaf = atoi(f[8]),
-                .to_old = atoi(f[9]), .lost_states = atoi(f[10])};
+                .to_old = atoi(f[9]), .lost_states = atoi(f[10]), .get = strtoull(f[11], NULL, 10), .got = strtoull(f[12], NULL, 10)};
     return 0;
 }
 
@@ -474,6 +475,50 @@ static outcome make(const card *c, bool copy) {
     return o;
 }
 
+/* The files that are missing, from the internet. Nothing is lost by a stop, so it doesn't ask */
+static outcome fetch(plan *p) {
+    const char *argv[] = {engine, "fetch", "--leaf", leaf_root, "--pair", pair, "--state", state, "--tools", tools, NULL};
+    outcome o = {.code = "internal"};
+    char line[2048], *f[4], detail[200], left[48], got[32], all[32];
+    int seconds = -1;
+    bool paused = false, checking = false, asked = false;
+    run r;
+    if (!start(&r, argv)) return o;
+    cat_footer_item footer[] = {{.button = CAT_BTN_B, .label = "Stop"}};
+    for (;;) {
+        cat_input_event ev;
+        bool want_stop = stop_requested;
+        while (cat_poll_input(&ev)) want_stop |= ev.pressed && !ev.repeated && ev.button == CAT_BTN_B;
+        if (want_stop && !asked) {
+            kill(r.pid, SIGTERM);
+            asked = true;
+        }
+        int n;
+        while ((n = next_line(&r, line, sizeof line, f, 4)) > 0) {
+            if (strcmp(f[0], "got") == 0) p->got = strtoull(f[1], NULL, 10), p->get = strtoull(f[2], NULL, 10), seconds = atoi(f[3]);
+            else if (strcmp(f[0], "step") == 0) checking = strcmp(f[1], "check-files") == 0;
+            else if (strcmp(f[0], "pause") == 0) paused = true;
+            else if (strcmp(f[0], "resume") == 0) paused = false;
+            else if (strcmp(f[0], "done") == 0) o.done = true;
+            else if (strcmp(f[0], "error") == 0) {
+                snprintf(o.code, sizeof o.code, "%s", f[1]);
+                cat_log("newcard: %s: %s", f[1], f[2]);
+            }
+        }
+        if (n < 0) break;
+        n = snprintf(detail, sizeof detail, "%s of %s", size_text(p->got, got, sizeof got), size_text(p->get, all, sizeof all));
+        if (asked) snprintf(detail, sizeof detail, "Stopping");
+        else if (paused) snprintf(detail + n, sizeof detail - (size_t)n, "\nWaiting for Wi-Fi");
+        else if (seconds >= 0 && !checking) snprintf(detail + n, sizeof detail - (size_t)n, "\nAbout %s left", time_text(seconds, left, sizeof left));
+        draw(checking ? "Checking the download" : "Downloading Leaf 1.0", detail, p->get ? (float)((double)p->got / (double)p->get) : 0, true,
+             asked ? NULL : footer, 1);
+        cat_request_frame_in(200);
+        cat_present();
+    }
+    finish(&r);
+    return o;
+}
+
 static const char *problem(const char *code) {
     static const struct { const char *code, *text; } list[] = {
         {"stopped", "Stopped.\n\nThe new card won't start until it's finished. You can go on with it later."},
@@ -486,6 +531,11 @@ static const char *problem(const char *code) {
         {"changed", "The card in the second slot isn't the one you chose.\n\nNothing was written to it."},
         {"busy", "Something still uses the card in the second slot.\n\nStop your services or restart your device, and try again."},
         {"newcard", "The new card doesn't give back what was written to it.\n\nTry another card. This one may be worn out."},
+        {"network", "New Card can't reach GitHub.\n\nCheck your Wi-Fi and try again. What's downloaded already stays."},
+        {"unsafe", "New Card can't make a safe connection to GitHub.\n\nCheck the date and time of your device, and whether your Wi-Fi asks you to sign in."},
+        {"gone", "The files for the new card aren't on GitHub anymore.\n\nUpdate New Card in Pak Rat, then try again."},
+        {"room", "Your old card is too full for the download.\n\nDelete something you don't need, and try again."},
+        {"download", "The download is damaged.\n\nNew Card has to get it again."},
         {"oldcard", "Your old card can't be read or written right now.\n\nCheck that it isn't full, and try again."},
     };
     for (size_t i = 0; i < sizeof list / sizeof *list; i++)
@@ -540,19 +590,48 @@ static bool leaf_is_too_old(void) {
     return v && sscanf(v + 1, "%d.%d", &major, &minor) == 2 && major == 0 && minor < 14;
 }
 
-/* The payload's names, for someone who has to copy them */
-static void missing_files(const plan *p, char *out, size_t size) {
-    char line[1024], names[600] = "";
-    FILE *f = fopen(pair, "r");
-    while (f && fgets(line, sizeof line, f)) {
-        char kind[16], name[256];
-        if (sscanf(line, "%15[^\t]\t%255[^\t]", kind, name) != 2) continue;
-        if ((strcmp(kind, "image") == 0 && !p->have_image) || (strcmp(kind, "leaf") == 0 && !p->have_leaf))
-            snprintf(names + strlen(names), sizeof names - strlen(names), "\n%s", name);
+static bool look_again(plan *p) {
+    cat_process_opts reading = {.message = "Reading your card"};
+    p->ok = false;
+    (void)cat_process_message(&reading, read_plan, p);
+    if (!p->ok) message(problem("internal"), "Exit", NULL);
+    return p->ok && !stop_requested;
+}
+
+/* The files the card is made from: downloaded, or copied by the user, who gets their names. False: the user leaves */
+static bool get_files(plan *p) {
+    while (!p->have_image || !p->have_leaf) {
+        bool one = p->have_image || p->have_leaf;
+        char line[1024], names[600] = "", text[1200], size[32];
+        FILE *f = fopen(pair, "r");
+        while (f && fgets(line, sizeof line, f)) {
+            char kind[16], name[256];
+            if (sscanf(line, "%15[^\t]\t%255[^\t]", kind, name) != 2) continue;
+            if ((strcmp(kind, "image") == 0 && !p->have_image) || (strcmp(kind, "leaf") == 0 && !p->have_leaf))
+                snprintf(names + strlen(names), sizeof names - strlen(names), "\n%s", name);
+        }
+        if (f) fclose(f);
+        if (!p->get) {
+            snprintf(text, sizeof text, "New Card needs %s on the card you started from:\n%s\n\nCopy %s to the top of that card, beside your Roms folder.",
+                     one ? "one more file" : "two files", names, one ? "it" : "them");
+            message(text, "Exit", NULL);
+            return false;
+        }
+        snprintf(text, sizeof text,
+                 "%s Leaf 1.0 from the internet?\n\nThat's %s%s. Connect to Wi-Fi first.\n\n"
+                 "No Wi-Fi? Copy %s to the top of your card, beside your Roms folder:\n%s",
+                 p->got ? "Go on downloading" : "Download", size_text(p->get - p->got, size, sizeof size), p->got ? " more" : "",
+                 one ? "this file" : "these files", names);
+        if (!message(text, "Exit", p->got ? "Go On" : "Download")) return false;
+        outcome o = fetch(p);
+        if (o.done) p->have_image = p->have_leaf = true;
+        else if (stop_requested) return false;
+        else {
+            if (strcmp(o.code, "stopped") != 0) message(problem(o.code), NULL, "OK");
+            if (!look_again(p)) return false;
+        }
     }
-    if (f) fclose(f);
-    snprintf(out, size, "New Card needs %s on the card you started from:\n%s\n\nCopy %s to the top of that card, beside your Roms folder.",
-             p->have_image || p->have_leaf ? "one more file" : "two files", names, p->have_image || p->have_leaf ? "it" : "them");
+    return true;
 }
 
 /* Leaf 1.0 has other emulators for these. False: the user leaves, to save first */
@@ -568,7 +647,6 @@ static bool saved_in_games(int lost) {
 }
 
 static void app(void) {
-    char text[1200];
     if (access("/etc/xylem", F_OK) == 0) {
         message("Your device already runs xylem.\n\nNew Card is for devices that still run their own system.", "Exit", NULL);
         return;
@@ -580,17 +658,7 @@ static void app(void) {
     card c = read_card();
     if (c.there && strcmp(c.holds, "finished") == 0 && (swap_cards(MADE_EARLIER, 0) || stop_requested)) return;
     plan p = {0};
-    cat_process_opts reading = {.message = "Reading your card"};
-    (void)cat_process_message(&reading, read_plan, &p);
-    if (!p.ok) {
-        message(problem("internal"), "Exit", NULL);
-        return;
-    }
-    if (!p.have_image || !p.have_leaf) {
-        missing_files(&p, text, sizeof text);
-        message(text, "Exit", NULL);
-        return;
-    }
+    if (!look_again(&p)) return;
     if (!message("Make a card with Leaf 1.0 in the second slot, with your games and saves on it.\n\n"
                  "Ports don't move, and neither do their saves. Install PortMaster and your ports again on the new card.\n\n"
                  "Settings, accounts and Wi-Fi don't move either. Set those up again too.", "Exit", "Next") ||
@@ -598,7 +666,7 @@ static void app(void) {
         return;
     bool copy = true, chosen = false;
     while (!stop_requested) {
-        if (!c.there && !wait_for_card(&c)) return;
+        if (!get_files(&p) || (!c.there && !wait_for_card(&c))) return;
         answer a = choose(&c, &p, &copy, &chosen);
         if (a == LEAVE) return;
         if (a == AGAIN || !confirm_erase(&c, &p, copy)) continue;
@@ -608,6 +676,7 @@ static void app(void) {
             return;
         }
         message(problem(o.code), NULL, "OK");
+        if (strcmp(o.code, "download") == 0 && !look_again(&p)) return;
         c = read_card();
     }
 }

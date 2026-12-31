@@ -14,18 +14,31 @@ You need:
 
 - A card of 16 GB or more. Everything on it gets erased.
 - Your charger.
-- Two files at the top of the card you use now, beside your `Roms` folder. New
-  Card tells you their names when you open it.
+- Wi-Fi. New Card downloads Leaf 1.0, which is about 410 MB, and puts it on the
+  card you use now until your new card is finished. You can also
+  [copy it there yourself](#without-wi-fi).
 
 1. Put the new card in the second slot and connect the charger.
 2. Open **New Card** in **Apps** and press **A**.
-3. Check **Card** and **On It Now**, so you know you're erasing the right one.
-4. Choose what happens to your **Games and Saves**. **Copy to New Card** puts
+3. Press **A** to download Leaf 1.0.
+4. Check **Card** and **On It Now**, so you know you're erasing the right one.
+5. Choose what happens to your **Games and Saves**. **Copy to New Card** puts
    them on the new card. **Keep on Old Card** leaves the new card without games,
    and your old card goes in the second slot.
-5. Press **A**, then hold **A** until the bar is full.
-6. When your new card is ready, choose **Turn Off** and take both cards out. Put
+6. Press **A**, then hold **A** until the bar is full.
+7. When your new card is ready, choose **Turn Off** and take both cards out. Put
    the new card in the main slot.
+
+## Without Wi-Fi
+
+Download these two files on a computer:
+
+- [xylem-mlp1-0.3.img.xz](https://github.com/Utility-Muffin-Research-Kitchen/xylem/releases/download/v0.3/xylem-mlp1-0.3.img.xz)
+- [Leaf-1.0.0-xylem-mlp1.zip](https://github.com/Utility-Muffin-Research-Kitchen/Leaf/releases/download/v1.0.0/Leaf-1.0.0-xylem-mlp1.zip)
+
+Copy them to the top of the card you use now, beside your `Roms` folder. Leave
+them as they are, without unpacking them. New Card finds them there and skips the
+download. When your new card is finished, you can delete them.
 
 ## Before you start: save inside your games
 
@@ -84,6 +97,17 @@ The new card doesn't start until it's finished. Put both cards back in, open
 copied again, and New Card remembers if you chose to keep your games on your old
 card.
 
+## The download stops
+
+If your Wi-Fi drops, New Card waits for a while and goes on by itself. If it gives
+up, or if you stop it, choose **Go On** the next time. It continues where it was.
+
+If New Card can't make a safe connection, check the date and time of your device.
+Wi-Fi that asks you to sign in first, as in a hotel, doesn't work either.
+
+New Card compares both files with the ones that were released before it erases
+your card. A damaged one gets downloaded again.
+
 ## New Card asks for a charger that's connected
 
 Your device has two USB ports. Use the one that charges it. A computer may not
@@ -107,13 +131,16 @@ checkout beside this one or in `CATASTROPHE_DIR`.
 ```
 make package-platform PLATFORM=mlp1   build/mlp1/package/NewCard.pak
 make package-smoke                    the same, zipped and checked
-make test                             the engine, on made-up cards that lose power at every step
+make test                             the engine, on made-up cards that lose power at every step,
+                                      with downloads that go wrong
 make test-ui                          the screens
 make test-stock STOCK=/path/rootfs.img   the pak in the system your device came with
 ```
 
-`pak/res/pair` names the one xylem image and the one Leaf zip New Card makes
-cards from. `scripts/make-pair.py` writes it. The pair here is for tests, and
+`pak/res/pair` names the one xylem image and the one Leaf zip New Card downloads
+and makes cards from: xylem 0.3 and Leaf 1.0.0. It never looks for newer ones, so
+a newer pair is a new release of New Card. `scripts/make-pair.py` writes it from the
+two files and their addresses. Without the addresses the pair is for tests, and
 `scripts/package-smoke.py --release` refuses it.
 
 New Card is MIT licensed. The tools it brings have their own licenses, in

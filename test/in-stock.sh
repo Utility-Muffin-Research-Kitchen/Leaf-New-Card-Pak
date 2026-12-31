@@ -19,6 +19,15 @@ in_stock() { chroot /stock /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HO
 for tool in "sfdisk --version" "mkfs.exfat -V" "fsck.exfat -V"; do
 	in_stock $PAK/bin/$tool > /tmp/said 2>&1; grep -qE "2\.41\.4|1\.2\.9" /tmp/said; ok "$tool runs" $?
 done
+# Offers HTTP/2 as GitHub does, which stock's libcurl can't live with
+mkdir /tmp/www; echo "all of it" > /tmp/www/a
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 -keyout /tmp/key -out /stock/tmp/cert 2> /dev/null
+(cd /tmp/www && exec openssl s_server -accept 4433 -key /tmp/key -cert /stock/tmp/cert -alpn h2,http/1.1 -WWW -quiet > /dev/null 2>&1) &
+server=$!
+sleep 1
+in_stock $PAK/bin/newcard-get https://127.0.0.1:4433/a /tmp/a 10 /tmp/cert > /tmp/said 2>&1 && cmp /tmp/www/a /stock/tmp/a
+ok "newcard-get downloads with stock's libcurl $(cat /tmp/said)" $?
+kill $server
 in_stock $PAK/bin/newcard-engine card --leaf /mnt/sdcard --state /tmp > /tmp/said 2>&1
 r=$?; ok "the engine looks for a card: $(tr '\t\n' '  ' < /tmp/said)" $r
 in_stock SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software SDL_VIDEO_DUMMY_SAVE_FRAMES=1 CAT_WINDOW_WIDTH=960 CAT_WINDOW_HEIGHT=720 \

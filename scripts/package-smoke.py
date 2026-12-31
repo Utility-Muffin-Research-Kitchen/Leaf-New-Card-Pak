@@ -40,6 +40,8 @@ check(struct.unpack(">II", icon[16:24]) == (256, 256), "the icon isn't 256x256")
 
 libraries = needed(package / "bin/newcard")
 check(libraries and libraries <= STOCK, f"newcard needs {libraries}")
+libraries = needed(package / "bin/newcard-get")
+check(libraries == {"libcurl.so.4", "libc.so.6", "ld-linux-aarch64.so.1"} or libraries == {"libcurl.so.4", "libc.so.6"}, f"newcard-get needs {libraries}")
 for tool in ("newcard-engine", "sfdisk", "mkfs.exfat", "fsck.exfat"):
     check(needed(package / "bin" / tool) is None, f"{tool} isn't static")
 engine = (package / "bin/newcard-engine").read_bytes()

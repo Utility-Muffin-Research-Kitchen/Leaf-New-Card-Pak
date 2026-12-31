@@ -67,6 +67,16 @@ typedef struct {
     unsigned long long bytes, room; /* room: in clusters, folders included */
 } nc_list;
 
+/* The xylem image and the Leaf zip this app was tested with */
+typedef struct {
+    char name[128], url[512], sha[65];
+    long long size, unpacked;
+    char path[1024];
+} nc_payload;
+
+/* How newcard-get ends */
+enum { GET_DONE = 0, GET_NETWORK = 10, GET_UNSAFE, GET_GONE, GET_FULL, GET_WRITE, GET_WRONG };
+
 /* main.c */
 extern volatile sig_atomic_t nc_stop;
 extern const char *nc_tools, *nc_state;
@@ -83,7 +93,7 @@ void nc_power(bool starting);
 int nc_run(const char *const argv[], const char *input, char *out, size_t out_size);
 char *nc_path(char *out, size_t size, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 bool nc_read_text(const char *path, char *out, size_t size);
-void nc_hash_file(const char *path, long long want_size, const char *want_sha, const char *what);
+bool nc_hash_is(const char *path, long long size, const char *sha);
 
 /* card.c */
 bool nc_find_card(const char *leaf_root, nc_card *card, const char **why);
@@ -128,6 +138,10 @@ void nc_list_own(nc_list *list, const char *root, bool keep);
 void nc_list_join(nc_list *list, const nc_list *more);
 int nc_lost_states(const nc_list *card, const char *root);
 size_t nc_add_to_old(const nc_list *moved, const char *root);
+
+/* fetch.c */
+unsigned long long nc_fetched(const nc_payload *p); /* bytes an earlier run left */
+void nc_fetch(const nc_payload *image, const nc_payload *leaf, const char *certificates); /* those without a path */
 
 /* ipc.c */
 bool nc_ask_leaf(const char *json, char *reply, size_t size);

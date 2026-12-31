@@ -155,13 +155,14 @@ void nc_plan(double seconds) {
 static int slow = 1;
 
 void nc_worked(double seconds) {
+    if (planned <= 0) return; /* a download has a bar of its own */
     worked += seconds;
     double now = nc_now();
     if (now - last_said < 0.5) return;
     last_said = now;
     double pace = worked > 20 ? (now - planned_at) / worked : slow;
     double left = planned > worked ? (planned - worked) * pace : 0;
-    nc_say("progress\t%d\t%d", planned > 0 ? (int)(1000 * (worked < planned ? worked / planned : 1)) : 0, (int)left);
+    nc_say("progress\t%d\t%d", (int)(1000 * (worked < planned ? worked / planned : 1)), (int)left);
 }
 
 bool nc_read_text(const char *path, char *out, size_t size) {
@@ -247,12 +248,14 @@ static void hex(const unsigned char *md, char out[65]) {
     for (int i = 0; i < 32; i++) sprintf(out + 2 * i, "%02x", md[i]);
 }
 
-void nc_hash_file(const char *path, long long want_size, const char *want_sha, const char *what) {
+/* Whether a file is the one it should be, as the card gives it back */
+bool nc_hash_is(const char *path, long long size, const char *sha) {
     static unsigned char buf[1 << 20];
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     struct stat st;
-    if (fd < 0 || fstat(fd, &st)) nc_fail("files", "%s isn't there", what);
-    if (st.st_size != want_size) nc_fail("files", "%s has the wrong size", what);
+    if (fd < 0) return false;
+    if (fstat(fd, &st) || st.st_size != size) return close(fd), false;
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     EVP_MD_CTX *c = EVP_MD_CTX_new();
     unsigned char md[32];
     char got[65];
@@ -267,24 +270,17 @@ void nc_hash_file(const char *path, long long want_size, const char *want_sha, c
     EVP_MD_CTX_free(c);
     close(fd);
     hex(md, got);
-    if (n < 0 || strcmp(got, want_sha) != 0) nc_fail("files", "%s is damaged", what);
+    return n == 0 && strcmp(got, sha) == 0;
 }
 
-/* The xylem image and the Leaf zip this app was tested with */
-typedef struct {
-    char name[128], url[512], sha[65];
-    long long size, unpacked;
-    char path[1024];
-} payload;
-
-static void read_pair(const char *file, payload *image, payload *leaf) {
+static void read_pair(const char *file, nc_payload *image, nc_payload *leaf) {
     FILE *f = fopen(file, "r");
     if (!f) nc_fail("internal", "no %s", file);
     char line[1024], kind[16];
     memset(image, 0, sizeof *image);
     memset(leaf, 0, sizeof *leaf);
     while (fgets(line, sizeof line, f)) {
-        payload p = {0};
+        nc_payload p = {0};
         if (sscanf(line, "%15[^\t]\t%127[^\t]\t%511[^\t]\t%lld\t%64[0-9a-f]\t%lld", kind, p.name, p.url, &p.size, p.sha,
                    &p.unpacked) != 6) continue;
         if (strcmp(kind, "image") == 0) *image = p;
@@ -294,7 +290,7 @@ static void read_pair(const char *file, payload *image, payload *leaf) {
     if (!image->size || !leaf->size) nc_fail("internal", "%s is incomplete", file);
 }
 
-static bool find_payload(payload *p, const char *leaf_root) {
+static bool find_payload(nc_payload *p, const char *leaf_root) {
     struct stat st;
     const char *places[] = {nc_state, leaf_root};
     for (size_t i = 0; i < 2; i++) {
@@ -302,6 +298,18 @@ static bool find_payload(payload *p, const char *leaf_root) {
         if (stat(p->path, &st) == 0 && st.st_size == p->size) return true;
     }
     return false;
+}
+
+/* In the app's own folder: New Card got it there, and may take it away */
+static bool downloaded(const nc_payload *p) {
+    size_t n = strlen(nc_state);
+    return strncmp(p->path, nc_state, n) == 0 && p->path[n] == '/';
+}
+
+static void check_payload(const nc_payload *p) {
+    if (nc_hash_is(p->path, p->size, p->sha)) return;
+    if (downloaded(p) && unlink(p->path) == 0) nc_fail("download", "%s is damaged", p->name);
+    nc_fail("files", "%s is damaged", p->name);
 }
 
 /* What an earlier run left, so this one can go on with it */
@@ -370,7 +378,7 @@ static unsigned long long leaf_room(unsigned long long len_sectors) {
     return bytes - bytes / NC_CLUSTER * 5 - 4 * MIB;
 }
 
-static unsigned long long needed(const nc_list *list, const payload *leaf) {
+static unsigned long long needed(const nc_list *list, const nc_payload *leaf) {
     unsigned long long n = list->room + (unsigned long long)leaf->size + (unsigned long long)leaf->unpacked;
     return n + n / 20;
 }
@@ -386,10 +394,11 @@ static double seconds(const nc_list *l) {
 }
 
 /* size: what a copy takes, for the screen that offers it, how many files Keep
- * adds to the old card, and which save states come to nothing */
+ * adds to the old card, which save states come to nothing, and how many bytes
+ * of the missing files there are to download, and how many are here already */
 static int say_size(const char *leaf_root, const char *pair) {
     nc_list list = {0};
-    payload image, leaf;
+    nc_payload image, leaf;
     read_pair(pair, &image, &leaf);
     nc_list_folders(&list, leaf_root);
     nc_list own = {0}, keep = {0}, moved = {0};
@@ -401,10 +410,51 @@ static int say_size(const char *leaf_root, const char *pair) {
     nc_list_drastic(&moved, &list, leaf_root);
     nc_list_join(&list, &moved);
     nc_list_join(&list, &own);
-    nc_say("size\t%zu\t%llu\t%llu\t%llu\t%d\t%d\t%d\t%d\t%zu\t%d", list.n, list.bytes, card_for(needed(&list, &leaf)),
+    const nc_payload *const files[] = {&image, &leaf};
+    bool have[2], can = true;
+    unsigned long long get = 0, got = 0;
+    for (int i = 0; i < 2; i++) {
+        have[i] = find_payload(i ? &leaf : &image, leaf_root);
+        if (have[i]) continue;
+        can = can && strncmp(files[i]->url, "https://", 8) == 0;
+        get += (unsigned long long)files[i]->size;
+        got += nc_fetched(files[i]);
+    }
+    nc_say("size\t%zu\t%llu\t%llu\t%llu\t%d\t%d\t%d\t%d\t%zu\t%d\t%llu\t%llu", list.n, list.bytes, card_for(needed(&list, &leaf)),
            card_for(needed(&keep, &leaf)), (int)((double)image.unpacked / RATE_IMAGE + (double)image.unpacked / RATE_BACK + 30 + seconds(&keep)),
            (int)(seconds(&list) - seconds(&keep)),
-           find_payload(&image, leaf_root), find_payload(&leaf, leaf_root), to_old, lost);
+           have[0], have[1], to_old, lost, can ? get : 0, can ? got : 0);
+    return 0;
+}
+
+static void stay_awake(const char *why) {
+    char ask[200], reply[2048];
+    snprintf(ask, sizeof ask, "{\"type\":\"suspend-inhibit-acquire\",\"scope\":\"block-suspend\",\"reason\":\"%s\"}", why);
+    if (nc_ask_leaf(ask, reply, sizeof reply)) {
+        char *t = strstr(reply, "\"token\":\"");
+        if (t) sscanf(t + 9, "%79[0-9a-fA-F]", lease);
+    }
+    if (!lease[0]) nc_fail("leaf", "Leaf didn't promise to stay awake");
+}
+
+/* fetch: what is missing of the two files, from where they were released */
+static int fetch_files(const char *leaf_root, const char *pair) {
+    nc_payload image, leaf;
+    read_pair(pair, &image, &leaf);
+    if (!find_payload(&image, leaf_root)) image.path[0] = '\0';
+    if (!find_payload(&leaf, leaf_root)) leaf.path[0] = '\0';
+    /* Leaf's own list first, as for its updates: stock's libcurl may name one that isn't there */
+    const char *launcher = getenv("UMRK_LAUNCHER_PATH");
+    char lists[3][1024] = {"", "", "/etc/ssl/certs/ca-certificates.crt"};
+    if (launcher && launcher[0]) nc_path(lists[0], sizeof lists[0], "%s/res/certs/cacert.pem", launcher);
+    nc_path(lists[1], sizeof lists[1], "%s/.system/leaf/platforms/mlp1/launcher/res/certs/cacert.pem", leaf_root);
+    int list = 0;
+    while (list < 2 && (!lists[list][0] || access(lists[list], R_OK))) list++;
+    stay_awake("Downloading Leaf 1.0");
+    nc_fetch(&image, &leaf, lists[list]);
+    clean_up();
+    nc_log("fetched");
+    nc_say("done");
     return 0;
 }
 
@@ -467,7 +517,7 @@ static void add_file(nc_list *list, const char *src, const char *dst) {
 }
 
 static int make_card(const char *leaf_root, const char *id, const char *pair, bool copy, const char *extra) {
-    payload image, leaf;
+    nc_payload image, leaf;
     read_pair(pair, &image, &leaf);
     nc_power(true);
 
@@ -500,8 +550,8 @@ static int make_card(const char *leaf_root, const char *id, const char *pair, bo
     double checking = (double)list.bytes / RATE_CHECK + (double)list.n / 400;
     double raw = (double)image.unpacked;
     nc_plan((double)(image.size + leaf.size) / RATE_CHECK + raw / RATE_IMAGE + raw / RATE_BACK + 10 + copying + checking);
-    nc_hash_file(image.path, image.size, image.sha, image.name);
-    nc_hash_file(leaf.path, leaf.size, leaf.sha, leaf.name);
+    check_payload(&image);
+    check_payload(&leaf);
     unsigned char *head = nc_buffer(NC_HEAD);
     nc_image_head(image.path, head);
     nc_card card;
@@ -517,13 +567,7 @@ static int make_card(const char *leaf_root, const char *id, const char *pair, bo
     nc_check_stop();
 
     /* 2 and 3. Awake, then the card to ourselves, and blank */
-    char reply[2048];
-    if (nc_ask_leaf("{\"type\":\"suspend-inhibit-acquire\",\"scope\":\"block-suspend\",\"reason\":\"Making a new card\"}",
-                    reply, sizeof reply)) {
-        char *t = strstr(reply, "\"token\":\"");
-        if (t) sscanf(t + 9, "%79[0-9a-fA-F]", lease);
-    }
-    if (!lease[0]) nc_fail("leaf", "Leaf didn't promise to stay awake");
+    stay_awake("Making a new card");
     int disk = nc_take(leaf_root, id, &card); /* checks the card again */
     char disk_path[512];
     nc_path(disk_path, sizeof disk_path, "%s/%s", NC_DEV, card.dev);
@@ -629,6 +673,8 @@ static int make_card(const char *leaf_root, const char *id, const char *pair, bo
     job_write(&now);
     unlink(journal);
     unlink(empty);
+    if (downloaded(&image)) unlink(image.path);
+    if (downloaded(&leaf)) unlink(leaf.path);
     size_t files = list.n - 2;
     for (size_t i = 0; i < list.n; i++) {
         skipped += list.v[i].skipped;
@@ -681,7 +727,8 @@ int main(int argc, char **argv) {
     if (!leaf_root || !leaf_root[0]) return fprintf(stderr, "newcard-engine: --leaf is needed\n"), 2;
     if (strcmp(command, "card") == 0) return say_card(leaf_root);
     if (strcmp(command, "size") == 0 && pair) return say_size(leaf_root, pair);
-    if (strcmp(command, "make") == 0 && pair && id) {
+    bool fetching = strcmp(command, "fetch") == 0;
+    if (pair && (fetching || (strcmp(command, "make") == 0 && id))) {
         /* The app going away is a stop */
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         char path[1024];
@@ -690,12 +737,14 @@ int main(int argc, char **argv) {
         nc_path(path, sizeof path, "%s/engine.log", nc_state);
         log_file = fopen(path, stat(path, &st) == 0 && st.st_size < 256 * 1024 ? "ae" : "we");
         if (!log_file) nc_fail("oldcard", "can't write %s: %s", path, strerror(errno));
-        nc_log("newcard-engine make%s", copy ? " --copy" : "");
+        nc_log("newcard-engine %s%s", command, copy ? " --copy" : "");
+        if (fetching) return fetch_files(leaf_root, pair);
         return make_card(leaf_root, id, pair, copy, extra);
     }
     fprintf(stderr,
             "newcard-engine card --leaf CARD [--state DIR]\n"
             "newcard-engine size --leaf CARD --pair FILE [--state DIR]\n"
+            "newcard-engine fetch --leaf CARD --pair FILE --state DIR --tools DIR\n"
             "newcard-engine make --leaf CARD --id ID --pair FILE --state DIR --tools DIR [--copy] [--list FILE]\n");
     return 2;
 }

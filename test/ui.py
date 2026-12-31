@@ -33,9 +33,12 @@ else:
     signal.signal(signal.SIGTERM, stop)
     said = 0
     while True: # says what the test puts in the file, when it does
-        lines = (t / "make").read_text().split("\\n")[:-1]
+        lines = (t / sys.argv[1]).read_text().split("\\n")[:-1]
         for line in lines[said:]:
             print(line, flush=True)
+            if line.startswith("error") or (line == "done" and sys.argv[1] == "fetch"):
+                (t / sys.argv[1]).write_text("")
+                sys.exit()
             if line.startswith("done"):
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
                 sys.stdout.close()
@@ -84,6 +87,7 @@ class App:
         self.put_card(card)
         (T / "size.line").write_text(size)
         (T / "make").write_text(make)
+        (T / "fetch").write_text("")
         # The device build sleeps on the pad's event node, not on X: a pipe stands in for one
         os.mkfifo(T / "pad")
         self.pad = os.open(T / "pad", os.O_RDWR | os.O_NONBLOCK)
@@ -115,9 +119,9 @@ class App:
         self.put_card(line)
         self.settle(before)
 
-    def say(self, *lines):
+    def say(self, *lines, to="make"):
         before = picture()
-        with open(T / "make", "a") as f:
+        with open(T / to, "a") as f:
             f.write("".join(l + "\n" for l in lines))
         self.settle(before)
 
@@ -159,6 +163,9 @@ class App:
 
     def calls(self):
         return (T / "calls").read_text().splitlines() if (T / "calls").exists() else []
+
+    def fetches(self):
+        return [c for c in self.calls() if c.startswith("fetch")]
 
     def makes(self):
         return [c for c in self.calls() if c.startswith("make")]
@@ -274,6 +281,9 @@ def case_refuse():
                     ("one-file", {"size": SIZE[:-7] + "1\t0\t0\t0"}), ("finished", {"card": FILES.replace("files", "finished")})):
         a = App(**k)
         a.shot(f"refuse-{name}")
+        if name.endswith(("files", "file")):
+            a.key("a")
+            a.shot(f"refuse-{name}")
         a.key(*(["b", "b"] if name == "finished" else ["b"])) # Not Now, then Exit
         ok(f"{name}: the app closes", a.ended() == 0, a.p.poll())
         ok(f"{name}: nothing was made", not a.makes())
@@ -283,6 +293,60 @@ def case_refuse():
     a = App()
     a.p.send_signal(signal.SIGTERM)
     ok("SIGTERM closes the app", a.ended() == 0, a.p.poll())
+    a.close()
+
+
+def case_fetch():
+    """The files from the internet: stopped, gone on with, no Wi-Fi, and then a card"""
+    def size(*rest):
+        return SIZE[:-7] + "\t".join(map(str, rest))
+    a = App(size=size(0, 0, 0, 0, 408424615, 0))
+    a.key("a")
+    a.shot("fetch-offer")
+    a.key("a")
+    until(lambda: a.fetches())
+    ok("asks the engine for them", len(a.fetches()) == 1 and "--tools" in a.fetches()[0], a.calls())
+    a.say("step\tdownload", "got\t0\t408424615\t-1", to="fetch")
+    a.shot("fetch-start")
+    a.say("got\t121000000\t408424615\t95", to="fetch")
+    a.shot("fetch-going")
+    a.say("pause\tnetwork", to="fetch")
+    a.shot("fetch-waiting")
+    a.say("resume", "step\tcheck-files", to="fetch")
+    a.shot("fetch-checking")
+    (T / "size.line").write_text(size(1, 0, 0, 0, 328832467, 121000000))
+    a.key("b")
+    ok("Stop stops the engine", until((T / "stopped").exists))
+    a.settle(still=1.2)
+    a.shot("fetch-go-on")
+    a.key("a")
+    until(lambda: len(a.fetches()) == 2)
+    for code in ("network", "unsafe", "gone", "room", "download"):
+        n = len(a.fetches())
+        a.say(f"error\t{code}\tdetail", to="fetch")
+        a.shot(f"fetch-{code}")
+        a.key("a")
+        a.settle(still=1.2)
+        a.key("a")
+        ok(f"{code}: can be tried again", until(lambda: len(a.fetches()) == n + 1), a.calls())
+    a.say("done", to="fetch")
+    a.shot("fetch-then-choose")
+    a.key("a")
+    a.erase()
+    ok("then the card gets made", len(a.makes()) == 1, a.calls())
+    # What was downloaded went bad since: back to the download
+    (T / "size.line").write_text(size(1, 0, 0, 0, 328832467, 0))
+    n = len(a.fetches())
+    a.say("error\tdownload\tdetail")
+    a.settle(still=1.2)
+    a.key("a")
+    a.settle(still=1.2)
+    a.shot("fetch-again")
+    a.key("a")
+    ok("a damaged download gets downloaded again", until(lambda: len(a.fetches()) == n + 1), a.calls())
+    a.p.send_signal(signal.SIGTERM)
+    ok("SIGTERM closes the app", a.ended() == 0, a.p.poll())
+    ok("and stops the download first", until((T / "stopped").exists, 1))
     a.close()
 
 

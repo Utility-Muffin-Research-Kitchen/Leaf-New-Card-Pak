@@ -3,7 +3,7 @@
 Loop devices stand in for the two cards and a made-up /sys says which is which.
 Two threads play stock: one is Leaf's daemon, the other mounts any partition the
 kernel shows on the new card, lock or no lock, as jawakad does."""
-import ctypes, hashlib, json, os, pathlib, re, shutil, signal, socket, struct, subprocess, sys, threading, time
+import ctypes, hashlib, http.server, json, os, pathlib, re, shutil, signal, socket, ssl, struct, subprocess, sys, threading, time
 
 W = pathlib.Path("/w")
 ENGINE = W / "build/newcard-engine-test"
@@ -514,7 +514,7 @@ def case_moved():
     before, want = b.old_tree(), b.want()
     want |= {to: before[of] for to, of in {**OWN, **MOVED, **DRASTIC}.items()}
     size = size_line(b)
-    ok("size counts them, and those Keep would add", size[1] == str(len(want)) and size[9:] == [str(len(MOVED)), "0"], (len(want), len(MOVED), size))
+    ok("size counts them, and those Keep would add", size[1] == str(len(want)) and size[9:11] == [str(len(MOVED)), "0"], (len(want), len(MOVED), size))
     lines = b.make()
     ok("the card gets made", lines[-1] == ["done", str(len(want)), "0"], lines[-3:])
     ok("the old card is unchanged", b.old_tree() == before)
@@ -540,7 +540,7 @@ def case_moved_keep():
     ok("the old card has the copies, and nothing else is new or different",
        now == before | {to: before[of] for to, of in MOVED.items()}, sorted(set(now) ^ set(before)))
     b.finished({p: before[p] for p in KEPT})
-    ok("then there's nothing to add", size_line(b)[9:] == ["0", "0"], size_line(b))
+    ok("then there's nothing to add", size_line(b)[9:11] == ["0", "0"], size_line(b))
     b.let_go()
     b.close()
 
@@ -915,6 +915,265 @@ def case_hidden():
     (T / "media/a.jpg").write_bytes(os.urandom(MIB))
     card = b.find()
     ok("files beside one nobody can read: no size", card[4:6] == ["files", "0"], card)
+    b.close()
+
+
+class Github:
+    """The releases: an address that points to another server, which can go on halfway.
+    What goes wrong is said per request: a list of (what, bytes sent before it)"""
+    def __init__(self, b, trusted=True):
+        self.files, self.asked, self.faults, self.pace = {}, [], [], 0
+        g, home = self, b.mk("github")
+
+        class Answer(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                name = self.path.rsplit("/", 1)[1]
+                if self.path.startswith("/release/"):
+                    self.send_response(302)
+                    self.send_header("Location", f"{g.at}/asset/{name}")
+                    self.send_header("Content-Length", "0")
+                    return self.end_headers()
+                what, after = g.faults.pop(0) if g.faults else ("", 0)
+                start = int(m[1]) if (m := re.match(r"bytes=(\d+)-", self.headers.get("Range", ""))) else 0
+                g.asked.append((name, start))
+                data = g.files.get(name)
+                if what.isdigit() or data is None:
+                    return self.send_error(int(what or 404))
+                if what == "plain": # to an address without encryption
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:1/{name}")
+                    return self.end_headers()
+                if what == "whole": # can't go on halfway
+                    start = 0
+                self.send_response(206 if start else 200)
+                if start:
+                    self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+                body = data[start:]
+                if what == "other":
+                    body = bytes(len(body))
+                if what == "longer":
+                    body += b"more"
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                end = after if what == "cut" else len(body)
+                for i in range(0, end, MIB // 4):
+                    self.wfile.write(body[i:min(end, i + MIB // 4)])
+                    time.sleep(g.pace)
+                self.close_connection = True
+
+            def log_message(self, *a):
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            def handle_error(self, *a): # the engine hung up
+                pass
+        sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+           "-keyout", home / "key", "-out", home / "cert")
+        self.server = Server(("127.0.0.1", 0), Answer)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(home / "cert", home / "key")
+        self.server.socket = tls.wrap_socket(self.server.socket, server_side=True, do_handshake_on_connect=False)
+        self.at = f"https://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        # The files move from the old card to the releases
+        lines = []
+        for line in (T / "pair").read_text().splitlines():
+            f = line.split("\t")
+            self.files[f[1]] = (b.card / f[1]).read_bytes()
+            (b.card / f[1]).unlink()
+            lines.append("\t".join(f[:2] + [f"{self.at}/release/{f[1]}"] + f[3:]))
+        (T / "pair").write_text("\n".join(lines) + "\n")
+        self.image, self.leaf = self.files
+        self.total = sum(map(len, self.files.values()))
+        tools = b.mk("tools")
+        for p in TOOLS.iterdir():
+            (tools / p.name).symlink_to(p)
+        (tools / "newcard-get").symlink_to(W / "build/newcard-get-test")
+        certs = b.card / ".system/leaf/platforms/mlp1/launcher/res/certs/cacert.pem"
+        certs.parent.mkdir(parents=True)
+        certs.write_text((home / "cert").read_text() if trusted else pathlib.Path("/etc/ssl/certs/ca-certificates.crt").read_text())
+        self.b = b
+
+    def fetch(self, on=None):
+        b = self.b
+        self.asked.clear()
+        p = subprocess.Popen([str(a) for a in (ENGINE, "fetch", "--leaf", b.card, "--pair", T / "pair", "--state", b.state, "--tools", T / "tools")],
+                             stdout=subprocess.PIPE, text=True, env=b.env())
+        lines = []
+        for line in p.stdout:
+            lines.append(line.rstrip("\n").split("\t"))
+            if on:
+                on(lines[-1], p)
+        p.wait()
+        return lines
+
+    def left(self):
+        """What the app hears: have the image, have Leaf, bytes to get, bytes here"""
+        f = sh(ENGINE, "size", "--leaf", self.b.card, "--pair", T / "pair", "--state", self.b.state, env=self.b.env()).split("\t")
+        return f[7:9] + f[11:13]
+
+    def right(self):
+        return all((self.b.state / n).is_file() and (self.b.state / n).read_bytes() == d for n, d in self.files.items()) and not self.parts()
+
+    def parts(self):
+        return {p.name[:-5]: p.stat().st_size for p in self.b.state.glob("*.part")}
+
+
+def case_fetch():
+    """The two files from their releases: in one go, stopped and gone on with, and only what is missing"""
+    b = Bench(games=False)
+    g = Github(b)
+    b.asked.clear()
+    ok("says what there is to get", g.left() == ["0", "0", str(g.total), "0"], g.left())
+    g.pace = 0.02
+    lines = g.fetch()
+    got = [int(l[1]) for l in lines if l[0] == "got"]
+    ok("gets both", lines[-1] == ["done"] and g.right(), lines[-3:])
+    ok("says how far it is", got == sorted(got) and all(l[2] == str(g.total) for l in lines if l[0] == "got"), got)
+    ok("Leaf stays awake for it", b.asked == ["suspend-inhibit-acquire", "suspend-inhibit-release"], b.asked)
+    ok("then there is nothing to get", g.left() == ["1", "1", "0", "0"], g.left())
+    ok("and asks for nothing", g.fetch()[-1] == ["done"] and not g.asked, g.asked)
+    (b.state / g.leaf).unlink()
+    old, others = ["xylem-older.img.xz", "Leaf-older.zip.part"], ["job", "saves.txt"]
+    for n in old + others:
+        (b.state / n).write_text("x")
+    ok("only the one that is missing", g.fetch()[-1] == ["done"] and g.asked == [(g.leaf, 0)] and g.right(), g.asked)
+    ok("an earlier New Card's downloads go, nothing else", [(b.state / n).exists() for n in old + others] == [False] * 2 + [True] * 2, list(b.state.iterdir()))
+
+    for n in g.files:
+        (b.state / n).unlink()
+    g.pace = 0.2
+    lines = g.fetch(on=lambda l, p: l[0] == "got" and int(l[1]) > MIB and p.send_signal(signal.SIGTERM))
+    parts = g.parts()
+    ok("a stop says so", lines[-1][:2] == ["error", "stopped"], lines[-2:])
+    ok("and keeps what is there", list(parts) == [g.image] and MIB < parts[g.image] < len(g.files[g.image]), parts)
+    ok("which it says", g.left() == ["0", "0", str(g.total), str(parts[g.image])], (g.left(), parts))
+    time.sleep(1)
+    ok("and nothing adds to it any more", g.parts() == parts, (parts, g.parts()))
+    g.pace = 0
+    ok("the next goes on from there", g.fetch()[-1] == ["done"] and g.asked == [(g.image, parts[g.image]), (g.leaf, 0)] and g.right(), g.asked)
+
+    # The app, or the engine, gone without a word
+    for n in g.files:
+        (b.state / n).unlink()
+    g.pace = 0.2
+    lines = g.fetch(on=lambda l, p: l[0] == "got" and int(l[1]) > MIB and p.send_signal(signal.SIGKILL))
+    time.sleep(0.5)
+    parts = g.parts()
+    time.sleep(1)
+    ok("a killed engine takes its download along", parts and g.parts() == parts, (parts, g.parts()))
+    g.pace = 0
+    ok("and that goes on too", g.fetch()[-1] == ["done"] and g.asked[0] == (g.image, parts[g.image]) and g.right(), g.asked)
+    b.close()
+
+
+def case_fetch_make():
+    """A card from downloaded files: gone from the old card once it is finished, and not before"""
+    b = Bench()
+    g = Github(b)
+    before, want = b.old_tree(), b.want()
+    ok("gets both", g.fetch()[-1] == ["done"])
+    lines = b.make(cut="copied")
+    ok("still there after a crash", g.right(), lines[-1:])
+    data = bytearray(g.files[g.leaf])
+    data[1000] ^= 1
+    (b.state / g.leaf).write_bytes(data)
+    start = b.bytes(0, 16 * MIB)
+    lines = b.make()
+    ok("one that went bad: says so, before the card is touched", lines[-1][:2] == ["error", "download"] and b.bytes(0, 16 * MIB) == start, lines[-1])
+    ok("and has to be downloaded again", g.left() == ["1", "0", str(len(g.files[g.leaf])), "0"], g.left())
+    ok("which works", g.fetch()[-1] == ["done"] and g.asked == [(g.leaf, 0)] and g.right(), g.asked)
+    lines = b.make()
+    ok("the card gets made", lines[-1][0] == "done", lines[-3:])
+    ok("the downloads are gone", not [p.name for p in b.state.iterdir() if p.name in g.files], list(b.state.iterdir()))
+    b.finished(want)
+    ok("the old card is unchanged", b.old_tree() == before)
+    b.let_go()
+    b.close()
+
+
+def case_fetch_wrong():
+    """What isn't right never gets the file's name"""
+    b = Bench(games=False)
+    g = Github(b)
+
+    def bad(what, code, *faults, asked=None):
+        g.faults[:] = faults
+        lines = g.fetch()
+        ok(f"{what}: {code}", lines[-1][:2] == ["error", code] and not (b.state / g.image).exists(), (lines[-2:], g.asked))
+        if asked is not None:
+            ok(f"{what}: asked {len(asked)} times", [s for _, s in g.asked] == asked, g.asked)
+        for p in b.state.glob("*.part"):
+            p.unlink()
+
+    def good(what, *faults, asked=None):
+        g.faults[:] = faults
+        lines = g.fetch()
+        ok(what, lines[-1] == ["done"] and g.right() and (asked is None or [s for _, s in g.asked] == asked), (lines[-2:], g.asked))
+        for p in b.state.iterdir():
+            if p.name in g.files:
+                p.unlink()
+
+    bad("another file, twice", "download", ("other", 0), ("other", 0), asked=[0, 0])
+    good("another file once: gets it again", ("other", 0), asked=[0, 0, 0])
+    bad("more than there should be", "download", ("longer", 0), ("longer", 0))
+    bad("a file that is gone", "gone", ("404", 0), asked=[0])
+    good("too many requests: later again", ("403", 0), asked=[0, 0, 0])
+    bad("no encryption after a redirect", "network", *[("plain", 0)] * 9)
+    (b.state / f"{g.image}.part").write_bytes(g.files[g.image][:MIB])
+    good("a server that can't go on halfway: from nothing", ("whole", 0), asked=[MIB, 0, 0])
+    (b.state / f"{g.image}.part").write_bytes(b"x" * MIB)
+    good("a bad first part: from nothing", asked=[MIB, 0, 0])
+    (b.state / f"{g.image}.part").write_bytes(b"x" * (len(g.files[g.image]) + 1))
+    good("a part that is too long: from nothing", asked=[0, 0])
+    (b.state / f"{g.image}.part").write_bytes(g.files[g.image])
+    good("a whole part without its name", asked=[0])
+
+    full = b.mk("oldcard/full")
+    n = os.statvfs(b.card).f_bavail * os.statvfs(b.card).f_frsize - g.total
+    for i in range(3): # FAT holds no file of 4 GB
+        with open(full / str(i), "wb") as f:
+            os.posix_fallocate(f.fileno(), 0, n // 3)
+    lines = g.fetch()
+    ok("no room for it: says so and asks for nothing", lines[-1][:2] == ["error", "room"] and not g.asked and not g.parts(), lines[-1])
+    shutil.rmtree(full)
+    good("with room again")
+    text = (T / "pair").read_text()
+    (T / "pair").write_text(re.sub(r"\thttps://\S+", "\t-", text))
+    ok("without addresses there is nothing to offer", g.left() == ["0", "0", "0", "0"], g.left())
+    (T / "pair").write_text(text)
+    b.close()
+    b = Bench(games=False)
+    g = Github(b, trusted=False)
+    lines = g.fetch()
+    ok("a server nobody vouches for", lines[-1][:2] == ["error", "unsafe"] and not g.asked and not any(g.parts().values()), lines[-1])
+    b.close()
+
+
+def case_fetch_network():
+    """Wi-Fi that comes and goes"""
+    b = Bench(games=False)
+    g = Github(b)
+    g.faults[:] = [("cut", MIB), ("503", 0), ("cut", MIB)]
+    lines = g.fetch()
+    ok("goes on by itself each time", lines[-1] == ["done"] and g.asked == [(g.image, 0), (g.image, MIB), (g.image, MIB), (g.image, 2 * MIB), (g.leaf, 0)] and g.right(), g.asked)
+    ok("and says when it waits", [l for l in lines if l[0] in ("pause", "resume")][:2] == [["pause", "network"], ["resume"]], lines)
+    for p in b.state.iterdir():
+        if p.name in g.files:
+            p.unlink()
+    g.faults[:] = [("cut", MIB)] + [("503", 0)] * 20
+    t = time.time()
+    lines = g.fetch()
+    ok(f"gives up after a while ({time.time() - t:.0f} s)", lines[-1][:2] == ["error", "network"] and len(g.asked) == 6 and g.parts() == {g.image: MIB}, (lines[-1], g.asked))
+    g.faults[:] = [("503", 0)] * 20
+    lines = g.fetch(on=lambda l, p: l[0] == "pause" and p.send_signal(signal.SIGTERM))
+    ok("a stop while it waits", lines[-1][:2] == ["error", "stopped"] and g.parts() == {g.image: MIB}, lines[-1])
+    g.server.shutdown()
+    g.server.server_close()
+    t = time.time()
+    lines = g.fetch()
+    ok(f"no network at all: soon ({time.time() - t:.0f} s)", lines[-1][:2] == ["error", "network"] and time.time() - t < 15, lines[-1])
+    ok("and what was there still is", g.parts() == {g.image: MIB} and b.asked[-1] == "suspend-inhibit-release", g.parts())
     b.close()
 
 
