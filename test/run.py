@@ -197,13 +197,18 @@ class Bench:
     def find(self):
         return sh(ENGINE, "card", "--leaf", self.card, "--state", self.state, env=self.env()).split("\t")
 
-    def start(self, card_id=None, copy=True, extra=None, cut=None, leaf=None):
+    def start(self, card_id=None, copy=True, extra=None, cut=None, leaf=None, app=False):
         args = [ENGINE, "make", "--leaf", leaf or self.card, "--id", card_id or self.find()[1], "--pair", T / "pair",
                 "--state", self.state, "--tools", TOOLS]
         args += ["--copy"] if copy else []
         args += ["--list", extra] if extra else []
-        return subprocess.Popen([str(a) for a in args], stdout=subprocess.PIPE, text=True,
-                                env=self.env(**({"NC_CUT": cut} if cut else {})))
+        # From the app it gets two logs on the old card: as its stderr, and one the app forgets to close
+        logs = [open(self.state / n, "a") for n in ("app.log", "app.txt")] if app else []
+        p = subprocess.Popen([str(a) for a in args], stdout=subprocess.PIPE, text=True, stderr=logs[0] if app else None,
+                             pass_fds=[l.fileno() for l in logs[1:]], env=self.env(**({"NC_CUT": cut} if cut else {})))
+        for l in logs:
+            l.close()
+        return p
 
     def make(self, on=None, **k):
         """Run to the end; on(line, process) sees each line. Returns the lines."""
@@ -313,7 +318,7 @@ def case_full():
     ok("a used card shows its files", card[0] == "card" and card[4] == "files" and int(card[5]) > MIB, card)
     before, want = b.old_tree(), b.want()
     seen = []
-    lines = b.make(on=lambda l, p: seen.append(l[1]) if l[0] == "step" and l[1] != "prepare" and os.path.ismount(T / "media") else None)
+    lines = b.make(app=True, on=lambda l, p: seen.append(l[1]) if l[0] == "step" and l[1] != "prepare" and os.path.ismount(T / "media") else None)
     ok("the card gets made", lines[-1] == ["done", str(len(want)), "0"], lines[-3:])
     ok("stock mounted nothing of it", not seen and not os.path.ismount(T / "media"), seen)
     ok("Leaf was asked to stay awake and to unmount, and was let go",
@@ -323,6 +328,12 @@ def case_full():
     b.last.send_signal(signal.SIGTERM)
     time.sleep(1.2)
     ok("and doesn't stop at that", b.last.poll() is None)
+    # What Leaf does to turn off. It waits forever for a card with a file open for writing
+    busy = subprocess.run(["mount", "-o", "remount,ro", b.card], capture_output=True, text=True).stderr
+    ok("Leaf can close the old card and turn off", not busy, (busy, [os.readlink(f) for f in pathlib.Path(f"/proc/{b.last.pid}/fd").iterdir()]))
+    sh("mount", "-o", "remount,rw", b.card)
+    taken = subprocess.run(["flock", "-n", T / "dev/mmcblk3", "true"]).returncode == 0
+    ok("and stock still can't have the new one", not taken)
     ok("no mounts or loop devices left", not b.left_behind(), b.left_behind())
     b.finished(want)
     ok("the old card is unchanged", b.old_tree() == before)

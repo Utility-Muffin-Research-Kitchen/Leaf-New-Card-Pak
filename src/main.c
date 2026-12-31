@@ -430,6 +430,19 @@ static void unmount_leaf(void) {
     nc_fail("newcard", "couldn't close the new card's games partition: %s", strerror(errno));
 }
 
+/* Leaf turns off only once it could make its own card read-only, and that
+ * fails while anything on it is open for writing: the app's log is our stderr,
+ * and what else the app had open came along. Keeps stdout, for one last line */
+static void close_all_but(int disk) {
+    int nothing = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (nothing >= 0) {
+        dup2(nothing, 0);
+        dup2(nothing, 2);
+    }
+    for (int fd = 3, last = (int)sysconf(_SC_OPEN_MAX); fd < (last > 0 && last < 65536 ? last : 65536); fd++)
+        if (fd != disk) close(fd);
+}
+
 static void drop_caches(int disk) {
     sync();
     ioctl(loop_fd, BLKFLSBUF, 0);
@@ -630,6 +643,7 @@ static int make_card(const char *leaf_root, const char *id, const char *pair, bo
     log_file = NULL;
     if (chdir("/")) {}
     mlockall(MCL_CURRENT); /* the old card may come out first, with this program on it */
+    close_all_but(disk);   /* before the app can offer to turn off */
     nc_say("progress\t1000\t0");
     nc_say("done\t%zu\t%zu", files, skipped);
     close(1);
