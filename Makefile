@@ -15,6 +15,7 @@ CC_ENGINE = aarch64-buildroot-linux-gnu-gcc -std=gnu11 -O2 -Wall -Wextra -Werror
 
 # A clean clone makes up its own xylem image
 build/test/body.json:
+	mkdir -p build/test # by the container it would belong to root
 	docker build -q -t newcard-test test > /dev/null
 	docker run --rm -v "$(CURDIR)":/w newcard-test python3 /w/test/make-image.py
 # Side by side; about a minute and a half

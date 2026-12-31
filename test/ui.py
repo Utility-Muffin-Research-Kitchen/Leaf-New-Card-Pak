@@ -28,6 +28,7 @@ def stop(*a):
     sys.exit(1)
 if sys.argv[1] in ("card", "size"):
     print((t / (sys.argv[1] + ".line")).read_text().strip(), flush=True)
+    (t / ("told-" + sys.argv[1])).write_text("1")
 else:
     signal.signal(signal.SIGTERM, stop)
     said = 0
@@ -56,6 +57,21 @@ def ok(what, good, more=""):
     print(f"  {'ok  ' if good else 'FAIL'} {what}{'' if good else '   ' + str(more)[:600]}", flush=True)
 
 
+def until(true, seconds=15):
+    """Wait for something, so that a busy computer only makes it take longer"""
+    end = time.time() + seconds
+    while not (good := true()) and time.time() < end:
+        time.sleep(0.03)
+    return good
+
+
+def picture():
+    """The screen without the top, where a clock may be"""
+    with open("/tmp/Xvfb_screen0", "rb") as f:
+        f.seek(960 * 4 * 80)
+        return hash(f.read())
+
+
 class App:
     def __init__(self, card=FILES, size=SIZE, make="", release='{"version": "0.14.0"}', **env):
         shutil.rmtree(T, ignore_errors=True)
@@ -65,23 +81,52 @@ class App:
         (T / "pak/bin/newcard-engine").chmod(0o755)
         (T / "pak/res/pair").write_text(PAIR)
         (T / "card/.umrk/mlp1/release.json").write_text(release)
-        self.card(card)
+        self.put_card(card)
         (T / "size.line").write_text(size)
         (T / "make").write_text(make)
         # The device build sleeps on the pad's event node, not on X: a pipe stands in for one
         os.mkfifo(T / "pad")
         self.pad = os.open(T / "pad", os.O_RDWR | os.O_NONBLOCK)
+        black = picture()
         self.p = subprocess.Popen([str(W / "build" / APP)], env=dict(ENV, **env), stderr=open(T / "err", "w"))
-        time.sleep(1.5)
+        # A press before the first screen is up gets lost. What the app asks the engine before it:
+        asks = None if "0.13" in release else "card" if "finished" in card.split("\t") else "size"
+        until(lambda: asks is None or (T / f"told-{asks}").exists(), 60)
+        self.settle(black, still=1.2) # longer than the dots of "Reading your card" take
 
-    def card(self, line):
+    def settle(self, before=None, seconds=15, still=0.3):
+        """Wait until the screen isn't as before any more, and then until it stays as it is"""
+        if before is not None:
+            until(lambda: picture() != before, seconds)
+        last, since = picture(), time.time()
+        end = since + 5
+        while time.time() - since < still and time.time() < end:
+            time.sleep(0.03)
+            if (now := picture()) != last:
+                last, since = now, time.time()
+
+    def put_card(self, line):
         (T / "card.tmp").write_text(line)
         os.rename(T / "card.tmp", T / "card.line")
 
-    def say(self, *lines, wait=0.7):
+    def card(self, line):
+        """Another card: the screen has to change"""
+        before = picture()
+        self.put_card(line)
+        self.settle(before)
+
+    def say(self, *lines):
+        before = picture()
         with open(T / "make", "a") as f:
             f.write("".join(l + "\n" for l in lines))
-        time.sleep(wait)
+        self.settle(before)
+
+    def erase(self):
+        """A down until the engine makes a card. The app counts from when it sees the press"""
+        subprocess.run(["xdotool", "keydown", "a"], env=ENV, check=True)
+        until(self.makes)
+        subprocess.run(["xdotool", "keyup", "a"], env=ENV, check=True)
+        self.settle()
 
     def hold(self, seconds, shot=None):
         """A down for this long, whatever a screenshot takes"""
@@ -91,17 +136,22 @@ class App:
             time.sleep(1)
             self.shot(shot)
         time.sleep(max(0, seconds - (time.time() - t)))
-        took = time.time() - t
         subprocess.run(["xdotool", "keyup", "a"], env=ENV, check=True)
-        time.sleep(0.4)
+        took = time.time() - t
+        self.settle()
         return took
 
-    def key(self, *names, wait=0.4):
+    def key(self, *names, nothing=None):
+        """Press these. Each has to change the screen, except with nothing: that many seconds to wait instead"""
         for n in names:
+            before = picture()
             subprocess.run(["xdotool", "key", n], env=ENV, check=True)
             time.sleep(0.02)
             os.write(self.pad, struct.pack("llHHi", 0, 0, 1, 0x130, 1)) # EV_KEY, BTN_SOUTH
-            time.sleep(wait)
+            if nothing is None:
+                self.settle(before)
+            else:
+                time.sleep(nothing)
 
     def shot(self, name):
         OUT.mkdir(parents=True, exist_ok=True)
@@ -113,7 +163,7 @@ class App:
     def makes(self):
         return [c for c in self.calls() if c.startswith("make")]
 
-    def ended(self, seconds=3):
+    def ended(self, seconds=15):
         try:
             return self.p.wait(timeout=seconds)
         except subprocess.TimeoutExpired:
@@ -130,7 +180,7 @@ def case_path():
     """From the first screen to turning off, with Copy"""
     a = App()
     a.shot("1-start")
-    a.key("a", wait=1)
+    a.key("a")
     a.shot("2-choose")
     a.key("Right")
     a.shot("3-choose-keep")
@@ -138,12 +188,13 @@ def case_path():
     a.shot("4-erase")
     # Many: a clock mistake once made every other press erase
     for i in range(40):
-        a.key("a", wait=0.02 + i / 1000)
+        a.key("a", nothing=0.02 + i / 1000)
     time.sleep(0.5)
+    a.settle()
     ok("forty short presses don't erase", not a.makes())
     took = a.hold(2.4, "5-erase-held")
     ok(f"nor does {took:.1f} s", took < 3 and not a.makes(), took)
-    a.hold(3.4)
+    a.erase()
     ok("three seconds do, for the card on the screen, with a copy",
        len(a.makes()) == 1 and "--id cid-1-2" in a.makes()[0] and "--copy" in a.makes()[0], a.makes())
     a.say("step\timage", "progress\t20\t3480")
@@ -157,35 +208,30 @@ def case_path():
     a.shot("8-check")
     a.say("step\tfinish", "progress\t1000\t0", "done\t9468\t2")
     a.shot("9-swap")
-    a.key("a", wait=1)
+    a.key("a")
     a.shot("9b-no-answer")
     a.key("a", "b")
     ok("the app closes", a.ended() == 0, a.p.poll())
-    for _ in range(170):
-        if (T / "outlived").exists():
-            break
-        time.sleep(0.1)
-    ok("the engine lives on and keeps the card", (T / "outlived").exists())
+    ok("the engine lives on and keeps the card", until((T / "outlived").exists, 30))
     a.close()
 
 
 def case_stop():
     """Stop asks first, then stops the engine"""
     a = App()
-    a.key("a", wait=1)
     a.key("a")
-    a.hold(3.4)
+    a.key("a")
+    a.erase()
     a.say("step\tcopy", "progress\t430\t1930")
     a.key("b")
     a.shot("stop-ask")
     a.key("b")
     ok("Keep Going goes on", not (T / "stopped").exists() and a.p.poll() is None)
-    a.key("b", "a", wait=0.8)
+    a.key("b", "a")
     a.shot("stop-done")
-    ok("Stop stops the engine", (T / "stopped").exists())
-    a.key("a", wait=1)
-    a.card(FILES.replace("files\t23400000000", "unfinished\t0"))
-    time.sleep(2)
+    ok("Stop stops the engine", until((T / "stopped").exists))
+    a.put_card(FILES.replace("files\t23400000000", "unfinished\t0")) # the app looks at it after OK
+    a.key("a")
     a.shot("unfinished")
     a.key("a")
     a.shot("unfinished-go-on")
@@ -200,26 +246,22 @@ def case_cards():
     a.key("a")
     a.shot("wait")
     a.card("none\tsmall")
-    time.sleep(1.5)
     a.shot("wait-small")
     a.card(FILES.replace("127865454592", "31914983424"))
-    time.sleep(1.6)
     a.shot("choose-too-small-for-copy")
     a.key("Right", "a")
     a.shot("too-much")
     a.key("a")
     a.card("none\tno-card")
-    time.sleep(2.2)
     a.shot("pulled")
+    until(lambda: all(c.startswith("card") for c in a.calls()[-3:]))
     ok("a pulled card is noticed", len([c for c in a.calls()[-3:] if c.startswith("card")]) == 3, a.calls()[-3:])
     a.card(FILES.replace("files\t23400000000", "xylem\t0"))
-    time.sleep(1.5)
     a.shot("holds-leaf-1.0")
     a.key("a")
     a.shot("erase-everything")
     a.key("b")
     a.card("none\tseveral")
-    time.sleep(1.5)
     a.shot("several")
     a.key("b")
     ok("the app closes", a.ended() == 0, a.p.poll())
@@ -231,9 +273,8 @@ def case_refuse():
     for name, k in (("old-leaf", {"release": '{"version": "0.13.2"}'}), ("old-leaf-v", {"release": '{"version": "v0.13.2"}'}), ("no-files", {"size": SIZE[:-7] + "0\t0\t0\t0"}),
                     ("one-file", {"size": SIZE[:-7] + "1\t0\t0\t0"}), ("finished", {"card": FILES.replace("files", "finished")})):
         a = App(**k)
-        time.sleep(0.5)
         a.shot(f"refuse-{name}")
-        a.key(*(["b", "b"] if name == "finished" else ["b"]), wait=1) # Not Now, then Exit
+        a.key(*(["b", "b"] if name == "finished" else ["b"])) # Not Now, then Exit
         ok(f"{name}: the app closes", a.ended() == 0, a.p.poll())
         ok(f"{name}: nothing was made", not a.makes())
         if name.startswith("old-leaf"):
@@ -248,18 +289,18 @@ def case_refuse():
 def case_states():
     """Save states that Leaf 1.0 can't load, and saves that Keep adds"""
     a = App(size=SIZE[:-3] + "3\t7")
-    a.key("a", wait=1)
+    a.key("a")
     a.shot("states")
-    a.key("b", wait=1)
+    a.key("b")
     ok("Exit closes the app, to save first", a.ended() == 0 and not a.makes(), a.p.poll())
     a.close()
     a = App(size=SIZE[:-3] + "3\t4")
-    a.key("a", wait=1)
+    a.key("a")
     a.shot("states-saturn")
-    a.key("a", wait=1)
+    a.key("a")
     a.key("Right", "a")
     a.shot("erase-keep-adds")
-    a.hold(3.4)
+    a.erase()
     ok("Next goes on", len(a.makes()) == 1 and "--copy" not in a.makes()[0], a.makes())
     a.close()
 
@@ -267,22 +308,24 @@ def case_states():
 def case_goon():
     """An unfinished card for Keep goes on as one. And a card that is too small for that"""
     a = App(card="card\tcid-1-2\t127865454592\tSD128\tunfinished\t0\t1\t1", size=SIZE[:-3] + "3\t0")
-    a.key("a", wait=1)
+    a.key("a")
     a.shot("go-on-choose")
     a.key("a")
     a.shot("go-on-keep")
-    a.key("a", wait=1)
+    a.key("a")
+    until(a.makes)
     ok("goes on with Keep", len(a.makes()) == 1 and "--copy" not in a.makes()[0], a.makes())
     a.close()
     a = App(card="card\tcid-1-2\t127865454592\tSD128\tunfinished\t0\t1\t0")
-    a.key("a", wait=1)
+    a.key("a")
     a.key("a")
     a.shot("go-on-copy")
-    a.key("a", wait=1)
+    a.key("a")
+    until(a.makes)
     ok("goes on with Copy", len(a.makes()) == 1 and "--copy" in a.makes()[0], a.makes())
     a.close()
     a = App(card=FILES.replace("127865454592", "31914983424"), size=SIZE.replace("3700000000", "33700000000"))
-    a.key("a", wait=1)
+    a.key("a")
     a.shot("too-small-for-keep")
     a.key("a")
     a.shot("too-much-for-keep")
@@ -295,16 +338,15 @@ def case_goon():
 def case_device():
     """The device build waits in poll(), not in SDL: a card that comes and goes, and SIGTERM"""
     a = App()
-    a.key("a", wait=1)
+    a.key("a")
     a.shot("device-list")
     a.key("Right", "Left") # a button used to use up the list's one refresh
     before = len(a.calls())
     a.card("none\tno-card")
-    time.sleep(4)
+    until(lambda: len(a.calls()) >= before + 3)
     ok("the list looks at the card on its own", len(a.calls()) >= before + 3, a.calls()[before:])
     a.shot("device-pulled")
     a.card(FILES)
-    time.sleep(3)
     a.shot("device-back")
     a.p.send_signal(signal.SIGTERM)
     ok("SIGTERM closes the app", a.ended() == 0, a.p.poll())
@@ -314,19 +356,19 @@ def case_device():
 def case_term():
     """Leaf ends the app while the engine works"""
     a = App()
-    a.key("a", wait=1)
     a.key("a")
-    a.hold(3.4)
+    a.key("a")
+    a.erase()
     a.say("step\tcopy", "progress\t430\t1930")
     a.p.send_signal(signal.SIGTERM)
     ok("SIGTERM closes the app", a.ended() == 0, a.p.poll())
-    ok("and stops the engine first", (T / "stopped").exists())
+    ok("and stops the engine first", until((T / "stopped").exists, 1))
     a.close()
 
 
 if __name__ == "__main__":
-    x = subprocess.Popen(["Xvfb", f":{NAME}", "-screen", "0", "960x720x24"], stderr=subprocess.DEVNULL)
-    time.sleep(1)
+    x = subprocess.Popen(["Xvfb", f":{NAME}", "-screen", "0", "960x720x24", "-fbdir", "/tmp"], stderr=subprocess.DEVNULL)
+    until(lambda: os.path.exists(f"/tmp/.X11-unix/X{NAME}") and os.path.exists("/tmp/Xvfb_screen0"))
     for name in sys.argv[1:]:
         print(f"== {name}", flush=True)
         globals()["case_" + name]()
